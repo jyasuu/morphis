@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- CI integration suite aligned with fail-closed row filters: hurl suites
+  that exercise the full catalog now send an explicit `X-Role: admin`
+  identity (compose runs with app auth disabled, headers trusted), and
+  `row_filters.hurl` carries both identity headers its filters require;
+  headerless list/search assertions now expect zero rows. The compose
+  app service runs `morphis migrate` before serving (audit_log etc.),
+  and `pgx-listen-rabbitmq` no longer passes `--channel-full-behavior`,
+  which the published pg_x image rejects (crash loop in CI).
+
 - Documentation site: mdBook (`book.toml`, `docs/SUMMARY.md`) organizing
   the existing guides plus new introduction, quick start, configuration,
   GraphQL API, MCP, security, architecture, deployment, and comparison

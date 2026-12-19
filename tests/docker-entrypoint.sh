@@ -52,11 +52,11 @@ PGPASSWORD=postgres psql -h db -U postgres -d morphis -c "
 # Clean up materials
 for mat in HTEST RLTEST1 RLTEST2 DTEST ES-TEST-A ES-TEST-B; do
   curl -s -X POST http://app:4000/graphql \
-    -H 'Content-Type: application/json' \
+    -H 'Content-Type: application/json' -H 'X-Role: admin' \
     -d "{\"query\":\"mutation { deleteMaterials(id: \\\"$mat\\\") { mat_no } }\"}" > /dev/null
 done
 # Clean up orphaned sizes (HL created by mutations test)
-curl -s -X POST http://app:4000/graphql -H 'Content-Type: application/json' \
+curl -s -X POST http://app:4000/graphql -H 'Content-Type: application/json' -H 'X-Role: admin' \
   -d '{"query":"{ sizesList(filter: { size_code: \"HL\" }) { id } }"}' | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
@@ -111,7 +111,7 @@ for f in mutations.hurl; do
 done
 
 echo "=== Clean up after mutations ==="
-curl -s -X POST http://app:4000/graphql -H 'Content-Type: application/json' \
+curl -s -X POST http://app:4000/graphql -H 'Content-Type: application/json' -H 'X-Role: admin' \
   -d "{\"query\":\"mutation { deleteMaterials(id: \\\"HTEST\\\") { mat_no } }\"}" > /dev/null
 PGPASSWORD=postgres psql -h db -U postgres -d morphis -c "
   DELETE FROM sizes WHERE size_code = 'HL';
@@ -134,7 +134,9 @@ done
 PGPASSWORD=postgres psql -h db -U postgres -d morphis -c "
   INSERT INTO user_permissions (user_id, tenant_id, region) VALUES
     ('tenant-alpha', 'tenant-alpha', 'test'),
-    ('tenant-beta', 'tenant-beta', 'test');
+    ('tenant-beta', 'tenant-beta', 'test'),
+    ('alpha', 'alpha', 'test'),
+    ('beta', 'beta', 'test');
   INSERT INTO user_permissions (user_id, tenant_id, region) VALUES
     ('user-a', '-', 'us'),
     ('user-a', '-', 'eu'),
@@ -217,7 +219,7 @@ PGPASSWORD=postgres psql -h db -U postgres -d morphis -c \
 FOUND=""
 for i in $(seq 1 45); do
   FOUND=$(curl -s -X POST http://app:4000/graphql \
-    -H 'Content-Type: application/json' \
+    -H 'Content-Type: application/json' -H 'X-Role: admin' \
     -d '{"query":"{ searchMaterials(query: \"\", filter: { material_features: { description: { eq: \"PIPELINE-REINDEX-PROBE\" } } }) { node { mat_no } } }"}' \
     | python3 -c "import json,sys; d=json.load(sys.stdin); r=d.get('data',{}).get('searchMaterials') or []; print(r[0]['node']['mat_no'] if r else '')" 2>/dev/null || true)
   if [ "$FOUND" = "M003" ]; then
@@ -240,7 +242,7 @@ PGPASSWORD=postgres psql -h db -U postgres -d morphis -c \
 FOUND=""
 for i in $(seq 1 45); do
   FOUND=$(curl -s -X POST http://app:4000/graphql \
-    -H 'Content-Type: application/json' \
+    -H 'Content-Type: application/json' -H 'X-Role: admin' \
     -d '{"query":"{ searchMaterials(query: \"\", filter: { material_features: { feature_attributes: { attr_value: { eq: \"PIPELINE-ATTR-PROBE\" } } } }) { node { mat_no } } }"}' \
     | python3 -c "import json,sys; d=json.load(sys.stdin); r=d.get('data',{}).get('searchMaterials') or []; print(r[0]['node']['mat_no'] if r else '')" 2>/dev/null || true)
   if [ "$FOUND" = "M003" ]; then

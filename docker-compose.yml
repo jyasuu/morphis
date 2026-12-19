@@ -40,6 +40,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # Apply morphis schema migrations (audit_log, approvals, webhooks)
+    # before serving; the server itself does not auto-migrate.
+    command: ["sh", "-c", "morphis migrate /app/config.yaml && exec morphis"]
     environment:
       MORPHIS_CONFIG: /app/config.yaml
       RUST_LOG: morphis=debug
@@ -121,12 +124,11 @@ services:
       - "pgx.notify"
       - "--mode"
       - "contract"
-      # Never silently drop a reindex event when the internal buffer is
-      # full (pgx default is drop_oldest); backpressure to PostgreSQL
-      # instead. Payloads are tiny ({"mat_no": ...}) and the downstream
-      # is a durable RabbitMQ queue.
-      - "--channel-full-behavior"
-      - "block"
+      # NOTE: pgx listen's --channel-full-behavior block (never silently
+      # drop a reindex event) is NOT passed: the published
+      # ghcr.io/jyasuu/pg_x:main binary rejects the flag and crash-loops
+      # (verified in CI 2026-12-19). Re-add once a published image
+      # supports it; until then the drop_oldest default applies.
     environment:
       DATABASE_URL: postgres://postgres:postgres@db:5432/morphis
     volumes:

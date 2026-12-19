@@ -105,12 +105,14 @@ pgx feeds the search index; morphis feeds authorised subscribers.
 
 ## What changed in this integration pass
 
-1. **No silent event loss in `listen`.** pgx's default
-   `channel_full_behavior` is `drop_oldest`: under backpressure it
-   discards reindex events, leaving the ES index stale with no signal.
-   Compose and `pgx/config.toml` now set `block` (backpressure to
-   PostgreSQL; payloads are `{"mat_no": ...}` and the downstream is a
-   durable queue).
+1. **No silent event loss in `listen` (pending a supporting image).**
+   pgx's default `channel_full_behavior` is `drop_oldest`: under
+   backpressure it discards reindex events, leaving the ES index stale
+   with no signal. Setting `block` is the intended fix, but the
+   published `ghcr.io/jyasuu/pg_x:main` binary rejects
+   `--channel-full-behavior` and crash-loops (verified in morphis CI,
+   2026-12-19), so compose and `pgx/config.toml` currently leave it
+   unset (commented out) until a published image supports the flag.
 2. **Idempotent consume.** `pgx-consume` now runs `--idempotent`
    (and `idempotent = true` in `pgx/config.toml`): RabbitMQ redeliveries
    are deduped in-process instead of recomposing and re-indexing.
@@ -188,14 +190,11 @@ operator wiring, not shipped automation.
 
 ## Not verified
 
-- The pgx binary/image was not executed for this pass (no Docker in the
-  verification environment; external code was read, not run). Flag names
-  (`--channel-full-behavior`, `--idempotent`), config keys
-  (`channel_full_behavior`, `idempotent`), payload shapes, and the
+- CI smoke test (2026-12-19): `pgx-consume --idempotent` runs on the
+  published image (idempotent mode + RabbitMQ consumer attach verified
+  in morphis CI); `pgx listen --channel-full-behavior` is rejected by
+  that image (see item 1 above). Payload shapes and the
   no-delete-sink finding are from pg_x README/source at the commit
-  above. The compose pipeline should be smoke-tested end-to-end
-  (`docker compose up db es rabbitmq pgx-listen-rabbitmq pgx-consume`,
-  update a material, confirm the ES document changes; delete one and
-  confirm the known limitation) before relying on the new flags.
+  above; delete-path behaviour still wants an end-to-end check.
 - Whether `ghcr.io/jyasuu/pg_x:main` currently matches pg_x main
   `47a8640` — pin by digest to make that question moot.

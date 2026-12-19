@@ -12,7 +12,7 @@ idempotent = true
 
 [connections.morphis.listen]
 channels = ["materials_channel"]
-channel_full_behavior = "block"
+# channel_full_behavior = "block"  # published pg_x image rejects this (CI 2026-12-19); re-enable with a supporting image
 
 [resolvers.material]
 sql = "SELECT mat_no, name, status, tenant_id FROM materials WHERE mat_no = $1"

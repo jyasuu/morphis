@@ -1,4 +1,8 @@
 # Row-level security integration tests
+# Row filters are fail-closed: a request missing an identity header a
+# filter needs sees zero rows / is denied on write (admin role excepted).
+# materials has BOTH a tenant column filter (X-Tenant-ID) and a subquery
+# filter (X-User-ID via user_permissions), so passing requests carry both.
 # Prerequisites:
 #   materials table must have a tenant_id column (nullable text)
 
@@ -6,6 +10,7 @@
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-alpha
+X-User-ID: tenant-alpha
 {
   "query": "mutation { createMaterials(input: { mat_no: \"RLTEST1\", name: \"Row Filter Test Alpha\", status: \"active\" }) { mat_no name tenant_id } }"
 }
@@ -18,6 +23,7 @@ jsonpath "$.data.createMaterials.tenant_id" == "tenant-alpha"
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-beta
+X-User-ID: tenant-beta
 {
   "query": "mutation { createMaterials(input: { mat_no: \"RLTEST2\", name: \"Row Filter Test Beta\", status: \"active\" }) { mat_no name tenant_id } }"
 }
@@ -30,6 +36,7 @@ jsonpath "$.data.createMaterials.tenant_id" == "tenant-beta"
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-alpha
+X-User-ID: tenant-alpha
 {
   "query": "{ materialsList { mat_no tenant_id } }"
 }
@@ -43,6 +50,7 @@ jsonpath "$.data.materialsList" count == 1
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-beta
+X-User-ID: tenant-beta
 {
   "query": "{ materialsList { mat_no tenant_id } }"
 }
@@ -56,6 +64,7 @@ jsonpath "$.data.materialsList" count == 1
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-alpha
+X-User-ID: tenant-alpha
 {
   "query": "{ materials(id: \"RLTEST1\") { mat_no tenant_id } }"
 }
@@ -68,6 +77,7 @@ jsonpath "$.data.materials.tenant_id" == "tenant-alpha"
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-beta
+X-User-ID: tenant-beta
 {
   "query": "{ materials(id: \"RLTEST1\") { mat_no tenant_id } }"
 }
@@ -75,7 +85,8 @@ HTTP 200
 [Asserts]
 jsonpath "$.data.materials" == null
 
-# List without headers — no filters applied, all rows visible
+# List without headers — fail-closed: filters configured but identity
+# headers missing, so zero rows (not "no filters applied")
 POST http://app:4000/graphql
 Content-Type: application/json
 {
@@ -83,8 +94,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.data.materialsList[*].mat_no" contains "RLTEST1"
-jsonpath "$.data.materialsList[*].mat_no" contains "RLTEST2"
+jsonpath "$.data.materialsList" count == 0
 
 # === Subquery row filter tests ===
 # materials table also has a subquery filter:
@@ -183,6 +193,7 @@ jsonpath "$.errors" count > 0
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-alpha
+X-User-ID: tenant-alpha
 {
   "query": "mutation { updateMaterials(id: \"RLTEST1\", input: { name: \"Alpha via Column Filter\" }) { mat_no name } }"
 }
@@ -195,6 +206,7 @@ jsonpath "$.data.updateMaterials.name" == "Alpha via Column Filter"
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-beta
+X-User-ID: tenant-beta
 {
   "query": "mutation { updateMaterials(id: \"RLTEST1\", input: { name: \"Should Not Work\" }) { mat_no } }"
 }
@@ -207,6 +219,7 @@ jsonpath "$.errors" count > 0
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-beta
+X-User-ID: tenant-beta
 {
   "query": "mutation { deleteMaterials(id: \"RLTEST1\") { mat_no } }"
 }
@@ -253,6 +266,7 @@ HTTP 200
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: alpha
+X-User-ID: alpha
 {
   "query": "{ searchMaterials(query: \"ES Row Filter\") { node { mat_no name } } }"
 }
@@ -265,6 +279,7 @@ jsonpath "$.data.searchMaterials[0].node.mat_no" == "ES-TEST-A"
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: beta
+X-User-ID: beta
 {
   "query": "{ searchMaterials(query: \"ES Row Filter\") { node { mat_no name } } }"
 }
@@ -273,7 +288,7 @@ HTTP 200
 jsonpath "$.data.searchMaterials" count == 1
 jsonpath "$.data.searchMaterials[0].node.mat_no" == "ES-TEST-B"
 
-# Search without headers — both ES docs visible
+# Search without headers — fail-closed, zero hits
 POST http://app:4000/graphql
 Content-Type: application/json
 {
@@ -281,7 +296,7 @@ Content-Type: application/json
 }
 HTTP 200
 [Asserts]
-jsonpath "$.data.searchMaterials" count == 2
+jsonpath "$.data.searchMaterials" count == 0
 
 # Clean up ES test docs
 DELETE http://es:9200/materials/_doc/ES-TEST-A
@@ -295,6 +310,7 @@ HTTP 200
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-alpha
+X-User-ID: tenant-alpha
 {
   "query": "mutation { deleteMaterials(id: \"RLTEST1\") { mat_no } }"
 }
@@ -305,6 +321,7 @@ jsonpath "$.data.deleteMaterials.mat_no" == "RLTEST1"
 POST http://app:4000/graphql
 Content-Type: application/json
 X-Tenant-ID: tenant-beta
+X-User-ID: tenant-beta
 {
   "query": "mutation { deleteMaterials(id: \"RLTEST2\") { mat_no } }"
 }
