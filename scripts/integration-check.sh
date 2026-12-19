@@ -75,7 +75,7 @@ check_step "Run hurl tests" docker compose run --rm tests
 check_step "Verify N+1 is gone (relation_batch log)" bash -c '
   # Strip ANSI color codes: tracing emits them between field names and
   # values (queries<ESC>[0m=<ESC>[0m1), which breaks a plain grep.
-  LOGS=$(docker compose logs app 2>/dev/null | sed "s/$(printf '\033')\[[0-9;]*m//g" | grep "relation_batch" || true)
+  LOGS=$(docker compose logs app 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "relation_batch" || true)
   if [ -z "$LOGS" ]; then
     echo "  ERROR: no relation_batch log lines found in app output" >&2
     exit 1
