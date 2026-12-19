@@ -72,18 +72,25 @@ check_step "Keycloak setup" python3 scripts/keycloak-setup.py
 check_step "Seed ES" bash seed_es.sh
 check_step "Run hurl tests" docker compose run --rm tests
 
-check_step "Verify N+1 is gone (relation_batch log)" bash -c '
+verify_relation_batch() {
   # Strip ANSI color codes: tracing emits them between field names and
   # values (queries<ESC>[0m=<ESC>[0m1), which breaks a plain grep.
-  LOGS=$(docker compose logs app 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "relation_batch" || true)
-  if [ -z "$LOGS" ]; then
+  local logs
+  logs=$(docker compose logs app 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep "relation_batch" || true)
+  if [ -z "$logs" ]; then
     echo "  ERROR: no relation_batch log lines found in app output" >&2
-    exit 1
+    return 1
   fi
-  echo "$LOGS" | grep -q "queries=1" || { echo "  ERROR: expected queries=1 but found: $LOGS" >&2; exit 1; }
-  echo "$LOGS"
+  # No pipe into grep -q: with pipefail, grep closing the pipe early
+  # SIGPIPEs echo and the check false-fails on large log output.
+  if ! grep -q "queries=1" <<<"$logs"; then
+    echo "  ERROR: expected queries=1 but found: $logs" >&2
+    return 1
+  fi
+  echo "$logs"
   echo "  OK: relation resolvers batched (queries=1, not N)"
-'
+}
+check_step "Verify N+1 is gone (relation_batch log)" verify_relation_batch
 
 echo ""
 echo "=== All backend checks passed ==="
