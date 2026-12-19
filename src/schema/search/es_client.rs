@@ -47,6 +47,15 @@ impl EsClient {
         EsClient::Unavailable
     }
 
+    /// Open a point-in-time for deep pagination (PIT + search_after).
+    pub(crate) async fn open_pit(&self, index: &str) -> Result<Option<String>, EsError> {
+        match self {
+            EsClient::Live(live) => live.open_pit(index).await.map(Some),
+            EsClient::Stub(_) => Ok(Some("stub-pit".into())),
+            EsClient::Unavailable => Err(EsError("Elasticsearch not configured".into())),
+        }
+    }
+
     pub(crate) async fn search(&self, index: &str, body: &Value) -> Result<Value, EsError> {
         match self {
             EsClient::Live(live) => live.search(index, body).await,
@@ -64,8 +73,46 @@ pub(crate) struct LiveEsClient {
 }
 
 impl LiveEsClient {
+    async fn open_pit(&self, index: &str) -> Result<String, EsError> {
+        let url = format!(
+            "{}/{}/_pit?keep_alive=1m",
+            self.url.trim_end_matches('/'),
+            index
+        );
+        let client = self.client.clone();
+        let resp = self
+            .breaker
+            .call(move || {
+                let client = client.clone();
+                let url = url.clone();
+                async move { client.post(&url).send().await }
+            })
+            .await
+            .map_err(|e| EsError(format!("ES PIT request failed: {e}")))?;
+        let status = resp.status();
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| EsError(format!("ES PIT parse failed: {e}")))?;
+        if !status.is_success() {
+            return Err(EsError(format!(
+                "ES PIT failed ({status}): {}",
+                es_error_reason(&body)
+            )));
+        }
+        body.get("id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| EsError("ES PIT response missing id".into()))
+    }
+
     async fn search(&self, index: &str, body: &Value) -> Result<Value, EsError> {
-        let url = format!("{}/{}/_search", self.url.trim_end_matches('/'), index);
+        // With a PIT, searches go to /_search without an index in the path.
+        let url = if body.get("pit").is_some() {
+            format!("{}/_search", self.url.trim_end_matches('/'))
+        } else {
+            format!("{}/{}/_search", self.url.trim_end_matches('/'), index)
+        };
         tracing::debug!(url = %url, body = %body, "ES request body");
         let client = self.client.clone();
         let resp = self
@@ -76,10 +123,29 @@ impl LiveEsClient {
             })
             .await
             .map_err(|e| EsError(format!("ES request failed: {}", e)))?;
-        resp.json::<Value>()
+        let status = resp.status();
+        let body = resp
+            .json::<Value>()
             .await
-            .map_err(|e| EsError(format!("ES parse failed: {}", e)))
+            .map_err(|e| EsError(format!("ES parse failed: {}", e)))?;
+        // An ES error body has no hits; without this check a missing index
+        // or a rejected query silently reads as "zero results".
+        if !status.is_success() {
+            return Err(EsError(format!(
+                "ES search failed ({status}): {}",
+                es_error_reason(&body)
+            )));
+        }
+        Ok(body)
     }
+}
+
+fn es_error_reason(body: &Value) -> String {
+    body.get("error")
+        .and_then(|e| e.get("reason"))
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| body.to_string())
 }
 
 #[derive(Clone)]
@@ -94,20 +160,43 @@ impl StubEsClient {
         let bool_body = &body["query"]["bool"];
         let size = body.get("size").and_then(Value::as_u64).unwrap_or(u64::MAX);
         let from = body.get("from").and_then(Value::as_u64).unwrap_or(0);
-        let mut matched: Vec<(f64, &Value)> = self
+        let matched: Vec<(f64, &Value)> = self
             .docs
             .iter()
             .filter(|doc| bool_matches(bool_body, doc))
             .map(|doc| (doc_score(bool_body, doc), doc))
             .collect();
-        matched.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let hits: Vec<Value> = matched
+        // Stable order: score desc, then document position (the _shard_doc
+        // tiebreaker analogue) so search_after cursors are deterministic.
+        let mut indexed: Vec<(usize, f64, &Value)> = matched
+            .into_iter()
+            .enumerate()
+            .map(|(i, (score, doc))| (i, score, doc))
+            .collect();
+        indexed.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        let total = indexed.len();
+        if let Some(after) = body.get("search_after").and_then(Value::as_array)
+            && after.len() == 2
+        {
+            let after_score = after[0].as_f64().unwrap_or(0.0);
+            let after_pos = after[1].as_u64().unwrap_or(0) as usize;
+            indexed.retain(|(pos, score, _)| {
+                *score < after_score || (*score == after_score && *pos > after_pos)
+            });
+        }
+        let hits: Vec<Value> = indexed
             .iter()
             .skip(from as usize)
             .take(size as usize)
-            .map(|(score, doc)| serde_json::json!({ "_source": doc, "_score": score }))
+            .map(|(pos, score, doc)| {
+                serde_json::json!({ "_source": doc, "_score": score, "sort": [score, pos] })
+            })
             .collect();
-        serde_json::json!({ "hits": { "hits": hits } })
+        serde_json::json!({ "hits": { "total": { "value": total }, "hits": hits } })
     }
 }
 
@@ -122,15 +211,14 @@ fn doc_score(body: &Value, doc: &Value) -> f64 {
     let mut score = 0.0;
     for clause in should {
         if let Some(multi_match) = clause.get("multi_match").and_then(Value::as_object) {
-            let needle = multi_match.get("query").and_then(Value::as_str).unwrap_or("");
+            let needle = multi_match
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let fields = multi_match
                 .get("fields")
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                })
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
                 .unwrap_or_default();
             for term in needle.split_whitespace() {
                 let matched = fields.iter().any(|field| {
@@ -150,6 +238,13 @@ fn doc_score(body: &Value, doc: &Value) -> f64 {
 fn bool_matches(body: &Value, doc: &Value) -> bool {
     if let Some(must) = body.get("must")
         && !clauses_match(must, doc)
+    {
+        return false;
+    }
+    // Permission clauses live in filter context; they gate membership (and
+    // therefore total hits) exactly like must, without affecting score.
+    if let Some(filter) = body.get("filter")
+        && !clauses_match(filter, doc)
     {
         return false;
     }
@@ -256,15 +351,14 @@ fn clause_matches(clause: &Value, doc: &Value) -> bool {
         return bool_matches(inner, doc);
     }
     if let Some(multi_match) = obj.get("multi_match").and_then(Value::as_object) {
-        let needle = multi_match.get("query").and_then(Value::as_str).unwrap_or("");
+        let needle = multi_match
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let fields = multi_match
             .get("fields")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-            })
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>())
             .unwrap_or_default();
         let terms = needle.split_whitespace().collect::<Vec<_>>();
         let term_matches = |term: &str| {

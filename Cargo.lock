@@ -292,7 +292,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth-proxy"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1698,7 +1698,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "identity-auth"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "jsonwebtoken",
  "reqwest",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "morphis"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-graphql",

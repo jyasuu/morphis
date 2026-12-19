@@ -16,7 +16,7 @@
 
 use async_graphql::dynamic::{InputObject, InputValue, TypeRef, ValueAccessor};
 
-use crate::config::{ColumnType, TableConfig};
+use crate::config::{ColumnType, TableConfig, quote_ident};
 
 /// Largest `in` list accepted, to stay far below Postgres' bind-parameter cap.
 const MAX_IN_VALUES: usize = 500;
@@ -54,7 +54,11 @@ const TEXT_ONLY: &[(&str, bool)] = &[
 ];
 const BOOLEAN: &[(&str, bool)] = &[("eq", false), ("ne", false)];
 
-fn operator_input(type_name: &'static str, scalar: &'static str, groups: &[&[(&str, bool)]]) -> InputObject {
+fn operator_input(
+    type_name: &'static str,
+    scalar: &'static str,
+    groups: &[&[(&str, bool)]],
+) -> InputObject {
     let mut input = InputObject::new(type_name);
     for (name, is_list) in groups.iter().flat_map(|g| g.iter()) {
         let ty = if *is_list {
@@ -70,7 +74,11 @@ fn operator_input(type_name: &'static str, scalar: &'static str, groups: &[&[(&s
 /// The shared operator input types, registered once for the whole schema.
 pub(crate) fn operator_inputs() -> Vec<InputObject> {
     vec![
-        operator_input("SqlStringOperatorsInput", TypeRef::STRING, &[COMPARABLE, TEXT_ONLY]),
+        operator_input(
+            "SqlStringOperatorsInput",
+            TypeRef::STRING,
+            &[COMPARABLE, TEXT_ONLY],
+        ),
         operator_input("SqlIntOperatorsInput", TypeRef::INT, &[COMPARABLE]),
         operator_input("SqlBigIntOperatorsInput", "BigInt", &[COMPARABLE]),
         operator_input("SqlFloatOperatorsInput", TypeRef::FLOAT, &[COMPARABLE]),
@@ -92,6 +100,9 @@ fn operator_type_name(col_type: &ColumnType) -> &'static str {
 pub(crate) fn build_where_input(name_caps: &str, table_config: &TableConfig) -> InputObject {
     let mut input = InputObject::new(where_input_name(name_caps));
     for col in &table_config.columns {
+        if col.is_protected() {
+            continue;
+        }
         input = input.field(InputValue::new(
             col.name.clone(),
             TypeRef::named(operator_type_name(&col.col_type)),
@@ -122,8 +133,8 @@ fn param_cast(col_type: &ColumnType) -> &'static str {
 /// equality operator in Postgres, so it is compared as text.
 fn column_expr(column: &str, col_type: &ColumnType) -> String {
     match col_type {
-        ColumnType::Json => format!("{}::text", column),
-        _ => column.to_string(),
+        ColumnType::Json => format!("{}::text", quote_ident(column)),
+        _ => quote_ident(column),
     }
 }
 
@@ -155,7 +166,7 @@ pub(crate) fn compile_where(
         let lhs = column_expr(&col.column, &col.col_type);
         let cast = param_cast(&col.col_type);
         // LIKE-family operators need text on both sides, whatever the column type.
-        let text_lhs = format!("{}::text", col.column);
+        let text_lhs = format!("{}::text", quote_ident(&col.column));
 
         for (op, value) in &col.ops {
             match (op.as_str(), value) {
@@ -199,11 +210,7 @@ pub(crate) fn compile_where(
                         "starts_with" => format!("{}%", escaped),
                         _ => format!("%{}", escaped),
                     };
-                    clauses.push(format!(
-                        "{} ILIKE ${} ESCAPE '\\'",
-                        text_lhs,
-                        next(&params)
-                    ));
+                    clauses.push(format!("{} ILIKE ${} ESCAPE '\\'", text_lhs, next(&params)));
                     params.push(pattern);
                 }
                 ("all", _) => {
@@ -257,7 +264,7 @@ pub(crate) fn extract_column_ops(
         let col = table_config
             .columns
             .iter()
-            .find(|c| c.name == key.as_str())
+            .find(|c| c.name == key.as_str() && !c.is_protected())
             .ok_or_else(|| format!("unknown column '{}' in `where`", key))?;
         let ops_obj = val
             .object()
@@ -312,11 +319,15 @@ mod tests {
     #[test]
     fn comparison_operators_cast_to_the_column_type() {
         let (sql, params) = compile_where(
-            &[ops("qty", ColumnType::Int, vec![("gte", s("5")), ("lt", s("10"))])],
+            &[ops(
+                "qty",
+                ColumnType::Int,
+                vec![("gte", s("5")), ("lt", s("10"))],
+            )],
             1,
         )
         .unwrap();
-        assert_eq!(sql, "qty >= $1::bigint AND qty < $2::bigint");
+        assert_eq!(sql, "\"qty\" >= $1::bigint AND \"qty\" < $2::bigint");
         assert_eq!(params, vec!["5", "10"]);
     }
 
@@ -324,7 +335,7 @@ mod tests {
     fn placeholders_start_at_first_param() {
         let (sql, params) =
             compile_where(&[ops("name", ColumnType::String, vec![("ne", s("x"))])], 3).unwrap();
-        assert_eq!(sql, "name <> $3");
+        assert_eq!(sql, "\"name\" <> $3");
         assert_eq!(params, vec!["x"]);
     }
 
@@ -339,7 +350,7 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(sql, "status IN ($2, $3)");
+        assert_eq!(sql, "\"status\" IN ($2, $3)");
         assert_eq!(params, vec!["a", "b"]);
     }
 
@@ -361,14 +372,18 @@ mod tests {
             &[ops(
                 "name",
                 ColumnType::String,
-                vec![("contains", s("50%_off\\")), ("starts_with", s("wo")), ("ends_with", s("ol"))],
+                vec![
+                    ("contains", s("50%_off\\")),
+                    ("starts_with", s("wo")),
+                    ("ends_with", s("ol")),
+                ],
             )],
             1,
         )
         .unwrap();
         assert_eq!(
             sql,
-            "name::text ILIKE $1 ESCAPE '\\' AND name::text ILIKE $2 ESCAPE '\\' AND name::text ILIKE $3 ESCAPE '\\'"
+            "\"name\"::text ILIKE $1 ESCAPE '\\' AND \"name\"::text ILIKE $2 ESCAPE '\\' AND \"name\"::text ILIKE $3 ESCAPE '\\'"
         );
         assert_eq!(params, vec!["%50\\%\\_off\\\\%", "wo%", "%ol"]);
     }
@@ -377,9 +392,17 @@ mod tests {
     fn typed_columns_cast_params_and_json_compares_as_text() {
         let (sql, _) = compile_where(
             &[
-                ops("created", ColumnType::DateTime, vec![("gt", s("2026-01-01T00:00:00Z"))]),
+                ops(
+                    "created",
+                    ColumnType::DateTime,
+                    vec![("gt", s("2026-01-01T00:00:00Z"))],
+                ),
                 ops("day", ColumnType::Date, vec![("eq", s("2026-01-01"))]),
-                ops("uid", ColumnType::Uuid, vec![("eq", s("00000000-0000-0000-0000-000000000000"))]),
+                ops(
+                    "uid",
+                    ColumnType::Uuid,
+                    vec![("eq", s("00000000-0000-0000-0000-000000000000"))],
+                ),
                 ops("doc", ColumnType::Json, vec![("eq", s("{}"))]),
             ],
             1,
@@ -387,7 +410,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sql,
-            "created > $1::timestamptz AND day = $2::date AND uid = $3::uuid AND doc::text = $4"
+            "\"created\" > $1::timestamptz AND \"day\" = $2::date AND \"uid\" = $3::uuid AND \"doc\"::text = $4"
         );
     }
 
@@ -401,7 +424,7 @@ mod tests {
             1,
         )
         .unwrap();
-        assert_eq!(sql, "a = $1::bigint AND b = $2::boolean");
+        assert_eq!(sql, "\"a\" = $1::bigint AND \"b\" = $2::boolean");
         assert_eq!(params, vec!["1", "true"]);
     }
 
@@ -413,7 +436,11 @@ mod tests {
 
     #[test]
     fn all_and_unknown_operators_are_errors_not_silent_noops() {
-        let all = ops("c", ColumnType::String, vec![("all", OpValue::List(vec!["x".into()]))]);
+        let all = ops(
+            "c",
+            ColumnType::String,
+            vec![("all", OpValue::List(vec!["x".into()]))],
+        );
         assert!(compile_where(&[all], 1).unwrap_err().contains("`all`"));
         let bogus = ops("c", ColumnType::String, vec![("regex", s("x"))]);
         assert!(compile_where(&[bogus], 1).is_err());
@@ -422,11 +449,15 @@ mod tests {
     #[test]
     fn injection_attempts_stay_in_bound_params() {
         let (sql, params) = compile_where(
-            &[ops("name", ColumnType::String, vec![("eq", s("x'; DROP TABLE t; --"))])],
+            &[ops(
+                "name",
+                ColumnType::String,
+                vec![("eq", s("x'; DROP TABLE t; --"))],
+            )],
             1,
         )
         .unwrap();
-        assert_eq!(sql, "name = $1");
+        assert_eq!(sql, "\"name\" = $1");
         assert_eq!(params, vec!["x'; DROP TABLE t; --"]);
     }
 }

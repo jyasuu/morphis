@@ -15,7 +15,10 @@ INDEX="${1:-materials}"
 
 echo "=== Creating index: $INDEX ==="
 curl -s $ES_AUTH -X PUT "$ES_URL/$INDEX" -H "Content-Type: application/json" -d '{
-  "settings": { "number_of_shards": 1, "number_of_replicas": 0 }
+  "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+  "mappings": { "properties": {
+    "tenant_id": { "type": "text", "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } } }
+  } }
 }' | python3 -m json.tool
 
 echo ""

@@ -106,8 +106,8 @@ tables:
         from_header: X-User-ID
         columns: [tenant_id]
         match_columns: [tenant_id]
-        from_source: materials
-        user_column: tenant_id
+        from_source: user_permissions
+        user_column: user_id
     relations:
       - name: sizes
         type: has_many
@@ -326,6 +326,7 @@ search_indexes:
     index: materials
     type: materials
     allow_raw_es_query: true
+    backend: pgroonga
     searchable_fields:
       - mat_no
       - name

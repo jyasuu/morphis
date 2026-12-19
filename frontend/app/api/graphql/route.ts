@@ -53,11 +53,12 @@ async function proxyToBackend(body: unknown) {
   if (accessToken) {
     headers["Authorization"] = `Bearer ${accessToken}`;
   } else if (JWT_SECRET) {
-    headers["Authorization"] = `Bearer ${signJwt({ sub: user.email || user.name || "admin", tenant_id: tenantId, role: user.role }, JWT_SECRET)}`;
+    const now = Math.floor(Date.now() / 1000);
+    headers["Authorization"] = `Bearer ${signJwt({ sub: user.email || user.name || "admin", tenant_id: tenantId, role: user.role, iat: now, exp: now + 3600 }, JWT_SECRET)}`;
   } else {
     headers["X-Tenant-ID"] = tenantId;
-    headers["X-Auth-Role"] = user.role;
-    headers["X-Auth-User"] = user.email || user.name || "unknown";
+    headers["X-Role"] = user.role;
+    headers["X-User-ID"] = user.email || user.name || "unknown";
   }
   let res;
   try {
@@ -79,7 +80,7 @@ async function proxyToBackend(body: unknown) {
     console.error("Backend response body:", bodyText.slice(0, 500));
     return NextResponse.json({ error: "Invalid backend response" }, { status: 502 });
   }
-  return NextResponse.json(data);
+  return NextResponse.json(data, { status: res.status });
 }
 
 export async function POST(req: NextRequest) {

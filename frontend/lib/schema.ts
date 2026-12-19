@@ -131,8 +131,10 @@ function isScalarKind(kind: string): boolean {
 export async function loadSchema(): Promise<SchemaCache> {
   if (cache) return cache;
 
-  const url =
-    process.env.NEXT_PUBLIC_GRAPHQL_URL || "http://localhost:4000/graphql";
+  // Introspection goes through the same authenticated proxy as queries:
+  // direct browser->backend calls carry no Bearer token (401 when backend
+  // auth is enabled) and are blocked by the backend's same-origin CORS.
+  const url = "/api/graphql";
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

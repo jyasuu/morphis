@@ -1,0 +1,354 @@
+# 製造業材料垂直版範本（唯讀預設）。角色權限範例見 roles.md。
+# ⚠ 安全警告：本範本 auth / mcp.auth 皆為 enabled: false，row filter 依賴
+# 請求自帶的 X-Tenant-ID / X-User-ID header——任何人都能偽造 header 冒充
+# 其他租戶/使用者（缺少 header 時 fail-closed 回零列，但偽造 header 即可冒充）。
+# 對外部署前務必啟用 auth（或 mcp.auth）讓身分來自 JWT，或把 morphis
+# 放在 auth-proxy / SSO 之後並禁止直連。僅限本機 demo 可維持現狀。
+database:
+  url: postgres://postgres:morphis_demo@db:5432/morphis
+  max_connections: 10
+limits:
+  max_depth: 10
+  max_complexity: 1000
+  default_limit: 100
+  max_limit: 1000
+server:
+  host: 0.0.0.0
+  port: 4000
+auth:
+  enabled: false
+mcp:
+  enabled: true
+  server_name: morphis-mcp
+  server_description: 'MCP server for morphis: explore and query your database tables
+    via GraphQL'
+  prompts:
+    system: You are a database assistant for a manufacturing company. Always start
+      with discover_tables to learn the schema, then graphql_schema to learn the GraphQL
+      query syntax. Use graphql to execute all queries — it can fetch a parent record
+      with all nested relations (sizes, colorways, features, attributes) in a single
+      call. MATERIALS is the central table — most queries start here.
+    query_guidance: 'WORKFLOW: discover_tables → graphql_schema → graphql. Always
+      start with discover_tables to learn available tables and relations. Then call
+      graphql_schema to learn exact query names (e.g. materialsList, material_featuresList),
+      filter arguments, return types, and nested fields. Use graphql as your primary
+      tool. For queries that filter on a related table''s field (e.g. ''materials
+      with feature X''), query from the related table side and nest the parent: material_featuresList(filter:
+      {feature_name: "Water Resistant"}) { mat_no feature_name description material
+      { mat_no name status sizes { size_code name } colorways { code hex } } } The
+      relation resolvers (material, sizes, colorways, feature_attributes) are available
+      as nested fields on the return type.'
+  auth:
+    enabled: false
+tables:
+  materials:
+    table: materials
+    primary_key:
+    - mat_no
+    prompt: 製造業原物料主檔：布料/材料編號、名稱、狀態。尺寸(sizes)、色卡(colorways)、特性(material_features，如防水
+      Water Resistant)皆掛在此表下，查詢材料問題一律從這裡開始。
+    common_queries:
+    - description: 找具備某特性的材料（如防水）
+      tool: graphql
+      params:
+        query: '{ material_featuresList(filter:{feature_name:"Water Resistant"}) {
+          mat_no material { mat_no name } } }'
+    - description: 材料完整規格（尺寸+色卡+特性）
+      tool: graphql
+      params:
+        query: '{ materials(id:"M001") { mat_no name sizes{size_code} colorways{hex}
+          material_features{feature_name} } }'
+    - description: 列出啟用中的材料
+      tool: list_materials
+      params:
+        filter:
+          status: active
+    columns:
+    - name: mat_no
+      type: string
+      nullable: false
+      unique: true
+      prompt: Unique material identifier (e.g. M001, M002)
+      examples:
+      - M001
+      - M002
+    - name: name
+      type: string
+      nullable: false
+      prompt: Display name of the material
+      examples:
+      - Premium Cotton Canvas
+      - Merino Wool Blend
+    - name: status
+      type: string
+      nullable: false
+      default: '''active'''
+      prompt: Lifecycle status of the material
+      examples:
+      - active
+      - discontinued
+    - name: tenant_id
+      type: string
+      nullable: true
+    row_filters:
+    - column: tenant_id
+      from_header: X-Tenant-ID
+      auto_set: true
+    - type: subquery
+      from_header: X-User-ID
+      columns:
+      - tenant_id
+      match_columns:
+      - tenant_id
+      from_source: user_permissions
+      user_column: user_id
+    relations:
+    - name: sizes
+      type: has_many
+      table: sizes
+      local_field: mat_no
+      foreign_field: mat_no
+    - name: colorways
+      type: has_many
+      table: colorways
+      local_field: mat_no
+      foreign_field: mat_no
+    - name: material_features
+      type: has_many
+      table: material_features
+      local_field: mat_no
+      foreign_field: mat_no
+  sizes:
+    table: sizes
+    primary_key:
+    - id
+    prompt: Size variants for materials (e.g. small, medium, large, numeric sizes)
+    common_queries:
+    - description: Find sizes by material code
+      tool: query
+      params:
+        table: sizes
+    columns:
+    - name: id
+      type: int
+      nullable: false
+      unique: true
+      auto_increment: true
+    - name: size_code
+      type: string
+      nullable: false
+      prompt: Size identifier code
+      examples:
+      - S
+      - M
+      - L
+      - XL
+      - '40'
+      - '42'
+    - name: mat_no
+      type: string
+      nullable: false
+      prompt: References the parent material
+    - name: name
+      type: string
+      nullable: false
+      prompt: Human-readable size name
+      examples:
+      - Small
+      - Medium
+      - Large
+    relations:
+    - name: material
+      type: belongs_to
+      table: materials
+      local_field: mat_no
+      foreign_field: mat_no
+  colorways:
+    table: colorways
+    primary_key:
+    - id
+    prompt: Color variants for materials with hex codes
+    columns:
+    - name: id
+      type: int
+      nullable: false
+      unique: true
+      auto_increment: true
+    - name: colorway_code
+      type: string
+      nullable: false
+      prompt: Color identifier code
+      examples:
+      - CW001
+      - CW002
+    - name: mat_no
+      type: string
+      nullable: false
+      prompt: References the parent material
+    - name: name
+      type: string
+      nullable: false
+      prompt: Color name
+      examples:
+      - Navy Blue
+      - Charcoal Gray
+      - Ivory White
+    - name: hex
+      type: string
+      nullable: true
+      prompt: Hex color code
+      examples:
+      - '#000080'
+      - '#36454F'
+      - '#FFFFF0'
+    relations:
+    - name: material
+      type: belongs_to
+      table: materials
+      local_field: mat_no
+      foreign_field: mat_no
+  material_features:
+    table: material_features
+    primary_key:
+    - id
+    prompt: Characteristics and attributes of materials. Use this to find materials
+      with specific features.
+    common_queries:
+    - description: Find features by material code
+      tool: query
+      params:
+        table: material_features
+    columns:
+    - name: id
+      type: int
+      nullable: false
+      unique: true
+      auto_increment: true
+    - name: mat_no
+      type: string
+      nullable: false
+      prompt: References the parent material
+    - name: feature_name
+      type: string
+      nullable: false
+      prompt: Name of the material characteristic
+      examples:
+      - Water Resistant
+      - Eco
+      - Flame Retardant
+      - UV Resistant
+    - name: description
+      type: string
+      nullable: true
+      prompt: Detailed description of the feature
+    relations:
+    - name: material
+      type: belongs_to
+      table: materials
+      local_field: mat_no
+      foreign_field: mat_no
+    - name: feature_attributes
+      type: has_many
+      table: feature_attributes
+      local_field: id
+      foreign_field: feature_id
+  feature_attributes:
+    table: feature_attributes
+    primary_key:
+    - id
+    prompt: Key-value attributes attached to material features (e.g. weight, thickness,
+      certification)
+    columns:
+    - name: id
+      type: int
+      nullable: false
+      unique: true
+      auto_increment: true
+    - name: feature_id
+      type: int
+      nullable: false
+      prompt: References the parent material_feature
+    - name: attr_name
+      type: string
+      nullable: false
+      prompt: Attribute key
+      examples:
+      - weight
+      - thickness
+      - certification
+      - treatment
+    - name: attr_value
+      type: string
+      nullable: false
+      prompt: Attribute value
+      examples:
+      - 200gsm
+      - 1.5mm
+      - OEKO-TEX
+      - DWR coating
+    relations:
+    - name: material_feature
+      type: belongs_to
+      table: material_features
+      local_field: feature_id
+      foreign_field: id
+  user_permissions:
+    table: user_permissions
+    primary_key:
+    - id
+    crud:
+      create: false
+      update: false
+      delete: false
+      read: true
+    columns:
+    - name: id
+      type: int
+      nullable: false
+      unique: true
+      auto_increment: true
+    - name: user_id
+      type: string
+      nullable: false
+    - name: tenant_id
+      type: string
+      nullable: false
+    - name: region
+      type: string
+      nullable: false
+  protected_data:
+    table: protected_data
+    primary_key:
+    - id
+    crud:
+      create: false
+      update: false
+      delete: false
+      read: true
+    columns:
+    - name: id
+      type: string
+      nullable: false
+      unique: true
+    - name: name
+      type: string
+      nullable: false
+    - name: value
+      type: string
+      nullable: true
+    - name: region
+      type: string
+      nullable: true
+    row_filters:
+    - type: subquery
+      from_header: X-User-ID
+      columns:
+      - region
+      match_columns:
+      - region
+      from_source: user_permissions
+      user_column: user_id
+      cache_ttl_secs: 30
+security:
+  read_only: true
+  audit_log: true

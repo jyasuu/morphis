@@ -1,0 +1,7 @@
+[
+  {"id": "discover-first", "question": "What tables are available in this database?", "expected_tools": ["discover_tables"]},
+  {"id": "get-material", "question": "Show me material M001.", "expected_tools": ["get_materials", "graphql"], "answer_contains": ["M001"]},
+  {"id": "list-active", "question": "List active materials, at most 5.", "expected_tools": ["list_materials", "graphql"]},
+  {"id": "nested-sizes", "question": "For material M001, what sizes and colorways exist?", "expected_tools": ["graphql", "get_materials"]},
+  {"id": "feature-filter", "question": "Which materials have the Water Resistant feature?", "expected_tools": ["graphql", "list_material_features"]}
+]

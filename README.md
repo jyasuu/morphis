@@ -1,38 +1,103 @@
 # Morphis
 
-A config-driven, dynamic GraphQL engine in Rust. Define your database schema in a YAML file and get a fully functional GraphQL API with CRUD operations and nested relation queries — no code generation or recompilation needed.
+**The database semantic layer for AI agents.** Point Morphis at your
+PostgreSQL and AI assistants (via MCP) get safe, typed, audited access to
+your data — row-level security, column masking, read-only mode, cost and
+timeout guardrails — without you hand-writing an API layer. The same config
+also serves a full GraphQL CRUD API and an auto-generated admin UI.
+
+## Quick start (5 minutes)
+
+No prebuilt binary or published Docker image is available yet — build from
+source (a publish workflow exists in `.github/workflows/docker-publish.yml`
+but has not been run for a release):
+
+```bash
+# 0. Build the binary
+cargo build --release -p morphis        # -> target/release/morphis
+#    (or: cargo install --path . --bin morphis  to put `morphis` on your PATH)
+
+# 1. Generate a config draft from your existing database
+./target/release/morphis introspect "postgres://user:pass@localhost:5432/mydb" --out config.yaml
+#    (review it: fill in prompts, add row_filters, mask sensitive columns;
+#     it defaults to security.read_only: true and binds 127.0.0.1)
+
+# 2. Run — the binary, or a locally built Docker image
+./target/release/morphis                  # MORPHIS_CONFIG=config.yaml
+docker build -t morphis . && docker run -p 4000:4000 -v ./config.yaml:/app/config.yaml morphis
+
+# 3. Connect your MCP client to http://localhost:4000/mcp
+```
+
+Demo with bundled data (PostgreSQL only, no Elasticsearch needed):
+
+```bash
+docker compose -f docker-compose.demo.yml up --build
+```
+
+Server endpoints: `POST /mcp` (MCP, Streamable HTTP, when `mcp.enabled`),
+`GET|POST /graphql`, `GET /playground`, `GET /health`. When enabled in
+config, also `GET /events` (CDC over SSE, `events.enabled`),
+`GET /approvals` (write-approval diff UI) and `GET /api/change-requests`
+plus `POST /api/change-requests/{id}/approve|reject`
+(`approvals.enabled`).
+
+### MCP tools
+
+| Tool | Purpose |
+|------|---------|
+| `discover_tables` | Tables, prompts, relations; `detail:true`, `max_tokens` budget |
+| `get_<table>` / `list_<table>` | Typed per-table tools generated from config |
+| `search_<index>` | Full-text search (per search index; PGroonga/pgvector/hybrid indexes need no Elasticsearch) |
+| `graphql_schema` / `graphql` | Raw GraphQL escape hatch for nested queries |
+| `propose_change` / `list_change_requests` / `approve_change` / `reject_change` | Agent write approvals (require `approvals.enabled`; see `docs/approvals.md`) |
+| `data_quality` | Data-quality report (admin role only) |
+
+The query tools run through the same guarded execution path: the caller's
+identity drives row filters, protected columns stay protected, and guarded
+GraphQL executions emit a structured audit event.
+
+### Security controls
+
+```yaml
+security:
+  read_only: true     # no mutation fields are generated
+  audit_log: true     # audit event per operation: log + morphis.audit_log table (after `morphis migrate`)
+limits:
+  max_depth: 10
+  max_complexity: 1000
+  max_cost: 10000           # estimated-cost ceiling
+  query_timeout_ms: 30000   # wall-clock ceiling
+tables:
+  users:
+    columns:
+      - name: password_hash
+        type: string
+        mask: hide          # invisible on every surface
+      - name: email
+        type: string
+        mask: mask          # exposed only as "***"
+    row_filters:
+      - column: tenant_id
+        from_header: X-Tenant-ID
+```
+
+Elasticsearch is optional: omit the `elasticsearch:` section and
+Elasticsearch-backed search fields report unavailable while everything else
+runs normally; PGroonga/pgvector/hybrid search indexes run inside
+PostgreSQL and need no Elasticsearch (see `docs/search-backends.md`).
 
 ## Features
 
-- **Config-driven schema** — YAML-defined tables, columns, types, and relations; no Rust changes to add tables
-- **CRUD permissions** — Per-table allow/deny for create, read, update, delete; missing operations are omitted from the GraphQL schema
-- **Composite primary keys** — Multi-column primary keys, composite FK matching in relations via `local_fields`/`foreign_fields`
-- **Automated CRUD** — `table(id)`, `tableList(filter/order/limit/offset)`, `createTable`, `updateTable`, `deleteTable`
-- **Relation resolvers** — `has_many`, `has_one`, `belongs_to` with arbitrary-depth nested traversal
-- **Type-safe** — Automatic PostgreSQL type-to-GraphQL scalar mapping; correct `Int` vs `String` PK handling
-- **Comparison operators** — `where: { price: { gte: 10 }, name: { contains: "wool" } }` on any list query (`eq`, `ne`, `in`, `gt`/`gte`/`lt`/`lte`, `contains`, `starts_with`, `ends_with`)
-- **Request guardrails** — configurable depth/complexity limits and a bounded `limit` on every list query
-- **Elasticsearch search** — Full-text search across configurable fields and nested joins with field-level filters
-- **Zero overhead** — Built on Axum, async-graphql (dynamic), and SQLx
-- **Auto-increment PKs** — Integer primary keys can be flagged `auto_increment: true` in config; they're omitted from create inputs and auto-generated by PostgreSQL
-
-## Quick start
-
-```bash
-# Start PostgreSQL and Elasticsearch
-docker compose up -d
-
-# Seed Elasticsearch with denormalized documents
-bash seed_es.sh
-
-# Run the server
-cargo run
-```
-
-Server starts at `http://localhost:4000`:
-- `GET /health` — health check
-- `POST /graphql` — GraphQL endpoint
-- `GET /playground` — GraphQL playground
+- **Config-driven schema** — YAML-defined tables, columns, types, relations, prompts; no code generation
+- **MCP-native** — typed per-table tools + semantic metadata (prompts, examples, common queries) for LLMs
+- **Row-level security** — column and subquery filters on queries, mutations, relations, and search
+- **CRUD permissions & read-only mode** — disabled operations are omitted from the schema
+- **Composite primary keys**, auto-increment PKs, nested relation traversal (DataLoader-batched)
+- **Comparison operators** — `where: { price: { gte: 10 }, name: { contains: "wool" } }`
+- **Guardrails** — depth/complexity/cost/timeout limits and bounded list sizes
+- **Search backends per index** — Elasticsearch (optional), PGroonga, pgvector, or hybrid RRF, same GraphQL/MCP interface
+- **Built on Axum, async-graphql (dynamic), SQLx, rmcp** — one server binary (build from source; see Quick start)
 
 ## Configuration
 
@@ -68,6 +133,7 @@ tables:
 | `default` | string | `null` | SQL default expression for the column (e.g. `'active'`) |
 | `prompt` | string | `null` | Natural language description of the column, used by MCP `discover_tables` |
 | `examples` | string[] | `null` | Example values for the column, used by MCP `discover_tables` |
+| `mask` | string | `null` | `hide` removes the column from every surface; `mask` exposes only `"***"` (see Security controls) |
 
 **Primary keys** can be single-column (`primary_key: [id]`) or **composite** (`primary_key: [order_id, line_no]`). Composite PKs generate multi-argument mutations and queries (using actual column names instead of `id`).
 
@@ -171,31 +237,55 @@ relations:
 }
 ```
 
-### Elasticsearch Search
+### Search
+
+Each search index exposes two query fields (for an index named `materials`):
+`searchMaterials` returns a list of hits, and `searchMaterialsPage` returns
+`{ hits, total, next_cursor }` for cursor pagination. Every hit is
+`{ score, node }` — `node` is the matched record (relations nest inside it),
+`score` the backend relevance score. Filters use operator objects
+(`{ status: { eq: "active" } }`), including nested join fields.
 
 ```graphql
 # Full-text search across all searchable fields (including nested)
-{ searchMaterials(query: "cotton") { mat_no name status } }
+{ searchMaterials(query: "cotton") { score node { mat_no name status } } }
 
-# Field-filtered search
-{ searchMaterials(query: "", filter: { status: "active" }) { mat_no name } }
+# Field-filtered search (empty query = match all, default limit 50)
+{ searchMaterials(query: "", filter: { status: { eq: "active" } }) { node { mat_no name } } }
 
-# Combined query + filter
-{ searchMaterials(query: "wool", filter: { status: "active" }) { mat_no name material_features { feature_name } } }
+# Combined query + filter, nested relations inside node
+{ searchMaterials(query: "wool", filter: { status: { eq: "active" } }) {
+    score node { mat_no name material_features { feature_name } } } }
 
-# Match all (empty query returns all documents, defaults to 50)
-{ searchMaterials(query: "") { mat_no name } }
+# Limit / offset (offset beyond 1000 requires cursor pagination, below)
+{ searchMaterials(query: "cotton", limit: 10) { score node { mat_no name } } }
 
-# Limit results
-{ searchMaterials(query: "cotton", limit: 10) { mat_no name } }
+# Cursor pagination: pass next_cursor back as `cursor` for the next page.
+# `total` is the permission-scoped hit count, or null when PostgreSQL
+# re-validation hid stale hits (reporting it would leak their existence).
+{ searchMaterialsPage(query: "cotton", limit: 2) {
+    total next_cursor hits { score node { mat_no name } } } }
+{ searchMaterialsPage(query: "cotton", limit: 2, cursor: "<next_cursor>") {
+    total next_cursor hits { score node { mat_no name } } } }
 ```
 
-Configure search indexes in `config.yaml` under `search_indexes`:
+Configure search indexes in `config.yaml` under `search_indexes`. The
+`backend` is per index — `elasticsearch` (default), `pgroonga`, `pgvector`,
+or `hybrid` (PGroonga + pgvector fused with Reciprocal Rank Fusion); the
+GraphQL/MCP interface is the same for all of them, and the PostgreSQL
+backends need no Elasticsearch service. See `docs/search-backends.md` for
+backend details (`search_column`, `vector_column`, the `vector` argument)
+and `docs/rls-and-search-consistency.md` for permission filtering and
+pagination semantics.
+
 ```yaml
 search_indexes:
   - name: materials_search
     index: materials
     type: materials
+    backend: pgroonga          # elasticsearch | pgroonga | pgvector | hybrid
+    search_column: search_doc  # pgroonga/hybrid: indexed text column
+    # vector_column: embedding # pgvector/hybrid: embedding column
     searchable_fields: [mat_no, name, status]
     join_fields:
       - name: features
@@ -215,8 +305,11 @@ search_indexes:
 
 Composite FK matching in search joins also supports `local_fields`/`foreign_fields` arrays (same pattern as relations).
 
-Documents must be indexed into Elasticsearch ahead of time (see `seed_es.sh`). The engine enriches search results with up-to-date join data from PostgreSQL.
-
+For the Elasticsearch backend, documents must be indexed ahead of time (see
+`seed_es.sh`); the engine returns IDs and documents are loaded from
+PostgreSQL with the caller's row filters re-applied. PGroonga/pgvector
+indexes are created from the DDL in `morphis migration-draft` output
+(reviewed by a human, never auto-applied).
 
 ### Filtering with operators
 
@@ -288,9 +381,15 @@ mcp:
 
 | Tool | Description |
 |------|-------------|
-| `discover_tables` | List available tables with prompts, relations (type + field mappings), search indexes, and common query patterns. **Always call first.** Pass `detail: true` to include full column types, prompts, and examples (default is lightweight with column names only). |
+| `discover_tables` | List available tables with prompts, relations (type + field mappings), search indexes, and common query patterns. **Always call first.** Pass `detail: true` to include full column types, prompts, and examples (default is lightweight with column names only); `max_tokens` caps the output size, downgrading detail in tiers. Tables with `crud.read: false` are omitted. |
+| `get_<table>` / `list_<table>` | Typed per-table tools generated from config (one pair per readable table): fetch one row by primary key, or list rows with an equality filter / limit / offset. |
+| `search_<index>` | Full-text search per search index. Generated for PGroonga/pgvector/hybrid indexes without Elasticsearch; an `elasticsearch`-backend index needs ES configured. |
 | `graphql_schema` | Introspect the GraphQL schema — returns all query names, filter arguments, return types, and available nested fields. Call before `graphql` to learn the exact query syntax. |
 | `graphql` | Execute a raw GraphQL query against the built-in endpoint. Supports nested relations, filtering, ordering, pagination, and mutations. |
+| `propose_change` | Propose a create/update/delete for human approval (dry-run diff, nothing is written). Requires `approvals.enabled`; refused in read-only mode. |
+| `list_change_requests` | List change requests visible to the caller, optionally filtered by status. Requires `approvals.enabled` and an identity. |
+| `approve_change` / `reject_change` | Decide a pending change request by id (four-eyes, approver roles, optimistic-lock checks). Require `approvals.enabled`. |
+| `data_quality` | Run data-quality checks (null rates, distinct counts, ranges, orphan FKs). Admin role only. |
 
 The AI workflow: `discover_tables` (overview) → `graphql_schema` (learn query syntax) → `graphql` (execute). Call `discover_tables(detail: true)` when you need full column types and examples for a deeper understanding.
 
@@ -323,6 +422,23 @@ mcp:
 ```
 
 When auth is enabled, the JWT sub/claims are mapped to HTTP headers that feed into row-level security filters.
+
+The same applies to the top-level `auth:` block, which guards the whole
+HTTP surface — `/graphql`, `/mcp`, `/events`, `/approvals` and
+`/api/change-requests` (only `/health` and the static `/playground` page
+are exempt). Requests without a valid Bearer token are rejected with
+401, and identity headers (`X-User-ID`, `X-Tenant-ID`, every configured
+row-filter / identity-mapping header) sent by the client are stripped and
+re-injected from the validated JWT, so they cannot be spoofed. Note
+`/events` (SSE) then also requires a Bearer header, which browser
+`EventSource` cannot set — use a fetch-based SSE client or the auth proxy
+for browser consumers.
+
+When `auth:` is **disabled**, identity headers are trusted as sent. That
+mode is only safe behind the auth proxy / SSO (which validates the JWT
+and injects the headers) with morphis not directly reachable; exposed
+directly, anyone can forge `X-Tenant-ID` / `X-User-ID` and bypass row
+filters.
 
 ### Using with opencode
 
@@ -363,7 +479,7 @@ tables:
 - **Reads**: all queries, lists, and relation resolvers append `WHERE tenant_id = $N` using the header value
 - **Creates**: when `auto_set: true`, user-supplied values for `tenant_id` are silently ignored and the column is populated from the header instead
 - **Updates/Deletes**: row filter is applied so only rows matching the header value can be modified
-- **Missing header**: filter is silently skipped (no `WHERE` clause added), allowing unauthenticated access to all rows
+- **Missing header**: fail-closed — a table with row filters returns no rows when the identity header is absent. The only bypass is an explicit `admin` role (`x-role: admin` from the JWT/proxy)
 
 ### Subquery-based filter
 
@@ -391,7 +507,11 @@ The subquery source (`from_source`) can be any table or view. Both filters can c
 
 Row filters are applied to Elasticsearch search queries using the same configuration. Column-based filters produce `term` queries; subquery-based filters look up permissions from PostgreSQL and generate `bool/should` clauses with per-row `bool/must` term pairs. Subquery results are cached with the per-filter `cache_ttl_secs` (default 60s) to avoid repeated lookups.
 
-**Note**: `term` queries on dynamically-mapped string fields require single-token header values (the standard analyzer splits on hyphens and other separators). Use `keyword`-mapped fields or ensure header values are single tokens when using ES row filters with dynamically-mapped indices.
+**Note**: permission `term` queries address the `<field>.keyword` sub-field,
+so permission fields need a `keyword` sub-field — the default dynamic
+mapping (`text` + `.keyword`) works, a bare `keyword` mapping does not
+(it has no `.keyword` sub-field, and every tenant then matches zero rows).
+See `docs/rls-and-search-consistency.md`.
 
 ## Testing
 
@@ -422,6 +542,7 @@ Test files (execute in this order due to side effects):
 - `tests/search.hurl` — Elasticsearch full-text search, field filters, and nested field search
 - `tests/row_filters.hurl` — Row-level security (column + subquery filters + RBAC)
 - `tests/auth_proxy.hurl` — Keycloak JWT auth through auth-proxy
+- `tests/mcp.hurl` — MCP endpoint reachability + JWT auth (through auth-proxy and direct)
 
 ## Frontend Admin UI
 
@@ -523,4 +644,12 @@ Translation files in `public/locales/` are fetched at runtime — no rebuild nee
 
 ## Limitations
 
-- **N+1 queries**: Relation resolvers execute one SQL query per related row. A list of N materials each loading their colorways will execute N+1 queries (one for the list, one per material). This is acceptable for small-to-medium result sets but will not scale for large lists with eager-loaded relations.
+- Relation loading is DataLoader-batched (one query per relation level, not
+  per row), but there is no per-relation row cap: a list query that nests a
+  large `has_many` loads every child row. Bound the parent list with
+  `limit` and the `limits:` guardrails.
+- Search `total` is reported as `null` when PostgreSQL re-validation hides
+  stale Elasticsearch hits, so clients must handle an unknown total (see
+  `docs/rls-and-search-consistency.md`).
+- No prebuilt binary or published Docker image yet; build from source
+  (see Quick start).

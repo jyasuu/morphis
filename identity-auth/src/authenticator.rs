@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use jsonwebtoken::{AlgorithmFamily, Algorithm as JwtAlgorithm, DecodingKey, Validation, decode};
+use jsonwebtoken::{Algorithm as JwtAlgorithm, AlgorithmFamily, DecodingKey, Validation, decode};
 
 use crate::Identity;
 use crate::jwks::JwksProvider;
@@ -63,7 +63,9 @@ impl Authenticator {
             }
         }
 
-        Err(AuthError("JWT validation failed: token rejected by all key sources".into()))
+        Err(AuthError(
+            "JWT validation failed: token rejected by all key sources".into(),
+        ))
     }
 
     /// Eagerly fetch and cache the JWKS key set, failing on error. Entry points that want
@@ -136,14 +138,16 @@ fn stringify_claim(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Number(n) => Some(n.to_string()),
         serde_json::Value::Bool(b) => Some(b.to_string()),
-        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            None
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{spawn_jwks_server, JwksTestServer, TEST_KID, TEST_RSA_PRIVATE_KEY};
+    use crate::test_support::{TEST_KID, TEST_RSA_PRIVATE_KEY, spawn_jwks_server};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const TEST_SECRET: &str = "test-secret-that-is-long-enough";
@@ -190,7 +194,10 @@ mod tests {
     }
 
     fn now() -> i64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
     }
 
     fn sign_hs256(claims: serde_json::Value) -> String {
@@ -265,7 +272,10 @@ mod tests {
             claim: "user.tenant_id".to_string(),
             header: "x-tenant-id".to_string(),
         }];
-        let identity = Authenticator::new(policy).authenticate(&token).await.unwrap();
+        let identity = Authenticator::new(policy)
+            .authenticate(&token)
+            .await
+            .unwrap();
         assert_eq!(identity.header_value("x-tenant-id"), Some("tenant-nested"));
     }
 
@@ -273,14 +283,18 @@ mod tests {
     async fn expired_token_rejected_when_exp_enforced() {
         // Expired well beyond the 60s clock-skew leeway.
         let token = sign_hs256(serde_json::json!({ "sub": "u", "exp": now() - 3600 }));
-        let result = Authenticator::new(secret_policy(true)).authenticate(&token).await;
+        let result = Authenticator::new(secret_policy(true))
+            .authenticate(&token)
+            .await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn expired_token_accepted_when_exp_not_enforced() {
         let token = sign_hs256(serde_json::json!({ "sub": "u", "exp": now() - 60 }));
-        let identity = Authenticator::new(secret_policy(false)).authenticate(&token).await;
+        let identity = Authenticator::new(secret_policy(false))
+            .authenticate(&token)
+            .await;
         assert!(identity.is_ok());
         assert_eq!(identity.unwrap().header_value("x-user-id"), Some("u"));
     }
@@ -296,7 +310,9 @@ mod tests {
     #[tokio::test]
     async fn token_without_exp_rejected_when_enforced() {
         let token = sign_hs256(serde_json::json!({ "sub": "u", "tenant_id": "t" }));
-        let result = Authenticator::new(secret_policy(true)).authenticate(&token).await;
+        let result = Authenticator::new(secret_policy(true))
+            .authenticate(&token)
+            .await;
         assert!(result.is_err());
     }
 
@@ -345,7 +361,10 @@ mod tests {
             jwks_url: Some(server.url()),
             ..jwks_policy(true)
         };
-        let identity = Authenticator::new(policy).authenticate(&token).await.unwrap();
+        let identity = Authenticator::new(policy)
+            .authenticate(&token)
+            .await
+            .unwrap();
         assert_eq!(identity.header_value("x-user-id"), Some("user-rsa"));
         assert_eq!(identity.header_value("x-tenant-id"), Some("tenant-b"));
         assert_eq!(identity.header_value("x-role"), Some("editor"));

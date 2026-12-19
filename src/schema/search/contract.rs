@@ -86,7 +86,11 @@ impl MaterialDocument {
             if feature.feature_name.is_empty() {
                 return Err(format!("feature {} has an empty feature_name", feature.id));
             }
-            if feature.description.as_deref().is_some_and(|d| !d.is_empty()) {
+            if feature
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.is_empty())
+            {
                 has_description = true;
             }
             if feature.feature_attributes.is_empty() {
@@ -116,7 +120,10 @@ fn contract_fixtures_deserialize_and_satisfy_the_read_path() {
         .map(|entry| entry.expect("read dir entry").path())
         .filter(|path| path.extension().map(|ext| ext == "json").unwrap_or(false))
         .collect();
-    assert!(!fixtures.is_empty(), "contract/materials must contain fixtures");
+    assert!(
+        !fixtures.is_empty(),
+        "contract/materials must contain fixtures"
+    );
     fixtures.sort();
 
     for path in fixtures {
@@ -124,7 +131,11 @@ fn contract_fixtures_deserialize_and_satisfy_the_read_path() {
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let doc: MaterialDocument = serde_json::from_str(&raw)
             .unwrap_or_else(|e| panic!("{} does not match the contract: {e}", path.display()));
-        doc.satisfies_read_path()
-            .unwrap_or_else(|reason| panic!("{} violates the read-path contract: {reason}", path.display()));
+        doc.satisfies_read_path().unwrap_or_else(|reason| {
+            panic!(
+                "{} violates the read-path contract: {reason}",
+                path.display()
+            )
+        });
     }
 }

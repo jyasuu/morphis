@@ -32,15 +32,21 @@ pub struct MCPState {
 pub struct MorphisMCPServer {
     config: Arc<Config>,
     schema: async_graphql::dynamic::Schema,
+    pool: sqlx::Pool<sqlx::Postgres>,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl MorphisMCPServer {
-    pub fn new(config: Arc<Config>, schema: async_graphql::dynamic::Schema) -> Self {
+    pub fn new(
+        config: Arc<Config>,
+        schema: async_graphql::dynamic::Schema,
+        pool: sqlx::Pool<sqlx::Postgres>,
+    ) -> Self {
         Self {
             config,
             schema,
+            pool,
             tool_router: Self::tool_router(),
         }
     }
@@ -49,12 +55,23 @@ impl MorphisMCPServer {
         let cfg = self.config.tables.get(table_name)?;
         let mut columns = Vec::new();
         for col in &cfg.columns {
+            if col.is_hidden() {
+                continue;
+            }
             columns.push(ColumnSchema {
                 name: col.name.clone(),
                 col_type: col.col_type.to_string(),
                 nullable: col.nullable,
-                prompt: col.prompt.clone(),
-                examples: col.examples.clone(),
+                prompt: if col.is_masked() {
+                    None
+                } else {
+                    col.prompt.clone()
+                },
+                examples: if col.is_masked() {
+                    None
+                } else {
+                    col.examples.clone()
+                },
                 is_pk: cfg.primary_key.contains(&col.name),
             });
         }
@@ -96,10 +113,21 @@ impl MorphisMCPServer {
     async fn discover_tables(
         &self,
         Parameters(args): Parameters<DiscoverTablesArgs>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        tracing::debug!(detail = args.detail, "MCP discover_tables called");
+        let identity = identity_from_extensions(&ctx.extensions);
+        tracing::info!(
+            target: "audit",
+            subject = %identity.subject(),
+            tool = "discover_tables",
+            detail = args.detail,
+            "audit"
+        );
         let mut tables = serde_json::Map::new();
         for name in self.config.tables.keys() {
+            if !self.config.tables[name].crud.read {
+                continue;
+            }
             if let Some(info) = self.col_info(name) {
                 let mut obj = serde_json::Map::new();
                 obj.insert("db_table".into(), serde_json::json!(info.db_table));
@@ -188,14 +216,58 @@ impl MorphisMCPServer {
         if let Some(qg) = query_guidance {
             result.insert("query_guidance".into(), serde_json::json!(qg));
         }
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string_pretty(&result).map_err(|e| {
-                McpError::internal_error(
-                    format!("Failed to serialize response: {}", e),
-                    None::<serde_json::Value>,
-                )
-            })?,
-        )]))
+        let mut text = serde_json::to_string_pretty(&result).map_err(|e| {
+            McpError::internal_error(
+                format!("Failed to serialize response: {}", e),
+                None::<serde_json::Value>,
+            )
+        })?;
+        if let Some(budget) = args.max_tokens {
+            // Tiered downgrade until within budget: drop guidance, then
+            // per-table prompts/common_queries, then column detail.
+            let mut tier = 0;
+            while text.len() > budget.saturating_mul(4) && tier < 3 {
+                tier += 1;
+                match tier {
+                    1 => {
+                        result.remove("system_prompt");
+                        result.remove("query_guidance");
+                    }
+                    2 => {
+                        if let Some(tables) =
+                            result.get_mut("tables").and_then(|t| t.as_object_mut())
+                        {
+                            for (_, t) in tables.iter_mut() {
+                                if let Some(o) = t.as_object_mut() {
+                                    o.remove("common_queries");
+                                    o.remove("prompt");
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(tables) =
+                            result.get_mut("tables").and_then(|t| t.as_object_mut())
+                        {
+                            for (_, t) in tables.iter_mut() {
+                                if let Some(o) = t.as_object_mut()
+                                    && let Some(cols) = o.get("columns").and_then(|c| c.as_array())
+                                {
+                                    let names: Vec<serde_json::Value> = cols
+                                        .iter()
+                                        .map(|c| c.get("name").cloned().unwrap_or(c.clone()))
+                                        .collect();
+                                    o.insert("columns".into(), serde_json::Value::Array(names));
+                                }
+                            }
+                        }
+                    }
+                }
+                result.insert("truncated".into(), serde_json::json!(true));
+                text = serde_json::to_string_pretty(&result).unwrap_or_default();
+            }
+        }
+        Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 
     /// Execute a GraphQL query against the built-in endpoint.
@@ -221,7 +293,14 @@ impl MorphisMCPServer {
         }
 
         let identity = identity_from_extensions(&ctx.extensions);
-        let resp = crate::schema::execute(&self.schema, request, identity).await;
+        let resp = crate::schema::execute_guarded(
+            &self.schema,
+            request,
+            identity,
+            &self.config,
+            "mcp:graphql",
+        )
+        .await;
 
         let value = serde_json::to_value(&resp).map_err(|e| {
             McpError::internal_error(
@@ -255,7 +334,17 @@ impl MorphisMCPServer {
     #[tool(
         description = "Get the GraphQL schema: all query names, filter arguments, return types, and nested fields. Call this before graphql to learn the exact query syntax."
     )]
-    async fn graphql_schema(&self) -> Result<CallToolResult, McpError> {
+    async fn graphql_schema(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let identity = identity_from_extensions(&ctx.extensions);
+        tracing::info!(
+            target: "audit",
+            subject = %identity.subject(),
+            tool = "graphql_schema",
+            "audit"
+        );
         // Return cached result — schema is static at runtime
         if let Some(cached) = SCHEMA_CACHE.get() {
             tracing::trace!("MCP graphql_schema cache hit");
@@ -379,6 +468,359 @@ impl MorphisMCPServer {
 
         Ok(CallToolResult::success(vec![Content::text(schema_json)]))
     }
+
+    /// Propose a write for human approval (changeset). Does not mutate.
+    #[tool(
+        description = "Propose a create/update/delete for approval. Dry-runs the change, stores before/after diff, and returns the pending change request. Requires approvals.enabled."
+    )]
+    async fn propose_change(
+        &self,
+        Parameters(args): Parameters<ProposeChangeArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let identity = identity_from_extensions(&ctx.extensions);
+        let request = crate::approvals::propose(
+            &self.pool,
+            &self.config,
+            &identity,
+            &args.table,
+            &args.operation,
+            args.pk.unwrap_or_default(),
+            args.changes.unwrap_or_default(),
+            args.reason,
+            args.idempotency_key,
+        )
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None::<serde_json::Value>))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&request).unwrap_or_default(),
+        )]))
+    }
+
+    /// List change requests awaiting approval.
+    #[tool(
+        description = "List write change requests, optionally filtered by status (pending/approved/rejected/expired/applied/failed)."
+    )]
+    async fn list_change_requests(
+        &self,
+        Parameters(args): Parameters<ListChangeRequestsArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let identity = identity_from_extensions(&ctx.extensions);
+        let requests = crate::approvals::list_visible(
+            &self.pool,
+            &self.config,
+            &identity,
+            args.status.as_deref(),
+            50,
+        )
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None::<serde_json::Value>))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&requests).unwrap_or_default(),
+        )]))
+    }
+
+    /// Approve and apply a pending change request.
+    #[tool(
+        description = "Approve and apply a pending change request by id. Four-eyes and optimistic-lock checks apply."
+    )]
+    async fn approve_change(
+        &self,
+        Parameters(args): Parameters<ChangeRequestIdArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let identity = identity_from_extensions(&ctx.extensions);
+        let request = crate::approvals::approve(&self.pool, &self.config, &identity, &args.id)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None::<serde_json::Value>))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&request).unwrap_or_default(),
+        )]))
+    }
+
+    /// Reject a pending change request.
+    #[tool(description = "Reject a pending change request by id.")]
+    async fn reject_change(
+        &self,
+        Parameters(args): Parameters<ChangeRequestIdArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let identity = identity_from_extensions(&ctx.extensions);
+        let request = crate::approvals::reject(&self.pool, &self.config, &identity, &args.id)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None::<serde_json::Value>))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&request).unwrap_or_default(),
+        )]))
+    }
+
+    /// Run data-quality checks (null rates, distinct counts, ranges, orphan FKs).
+    #[tool(
+        description = "Run data-quality checks over all tables: row counts, per-column null rate/distinct/min/max, orphan foreign keys, and warnings. Returns a structured JSON report."
+    )]
+    async fn data_quality(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let identity = identity_from_extensions(&ctx.extensions);
+        let report = crate::quality::run_checks_for(&self.pool, &self.config, &identity)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None::<serde_json::Value>))?;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&report).unwrap_or_default(),
+        )]))
+    }
+}
+
+// ── Typed per-table tools (generated from config) ───────────────
+//
+// For every readable table the MCP surface also exposes:
+//   get_<table>    — fetch one row by primary key
+//   list_<table>   — list rows with equality filter / limit / offset
+//   search_<index> — full-text search when a search index exists
+// These are thin, typed wrappers over the same guarded GraphQL execution
+// seam, so row filters, masking, read-only mode, cost/timeout limits and
+// audit logging apply identically. Raw `graphql` remains the escape hatch.
+
+/// A `search_<index>` tool exists whenever the index's backend can actually
+/// serve it: PGroonga/pgvector/hybrid run inside PostgreSQL and need no
+/// Elasticsearch; only the elasticsearch backend requires ES configured.
+fn search_tool_available(idx: &crate::config::SearchIndexConfig, es_configured: bool) -> bool {
+    idx.backend != crate::config::SearchBackend::Elasticsearch || es_configured
+}
+
+fn visible_columns(cfg: &crate::config::TableConfig) -> Vec<String> {
+    cfg.columns
+        .iter()
+        .filter(|c| !c.is_hidden())
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+fn pk_is_int(cfg: &crate::config::TableConfig, pk: &str) -> bool {
+    cfg.columns.iter().any(|c| {
+        c.name == pk
+            && matches!(
+                c.col_type,
+                crate::config::ColumnType::Int | crate::config::ColumnType::Int64
+            )
+    })
+}
+
+impl MorphisMCPServer {
+    fn generated_tools(&self) -> Vec<Tool> {
+        let mut tools = Vec::new();
+        let mut names: Vec<&String> = self.config.tables.keys().collect();
+        names.sort();
+        for name in names {
+            let cfg = &self.config.tables[name];
+            if !cfg.crud.read {
+                continue;
+            }
+            let prompt = cfg.prompt.clone().unwrap_or_default();
+            // get_<table>
+            let mut props = serde_json::Map::new();
+            let mut required = Vec::new();
+            if cfg.primary_key.len() == 1 {
+                let pk = &cfg.primary_key[0];
+                props.insert(
+                    "id".into(),
+                    serde_json::json!({"type": if pk_is_int(cfg, pk) {"integer"} else {"string"}, "description": format!("Primary key ({pk})")}),
+                );
+                required.push(serde_json::json!("id"));
+            } else {
+                for pk in &cfg.primary_key {
+                    props.insert(
+                        pk.clone(),
+                        serde_json::json!({"type": if pk_is_int(cfg, pk) {"integer"} else {"string"}}),
+                    );
+                    required.push(serde_json::json!(pk));
+                }
+            }
+            tools.push(Tool::new(
+                format!("get_{name}"),
+                format!("Fetch one {name} row by primary key. {prompt}"),
+                Arc::new(
+                    serde_json::json!({"type":"object","properties":props,"required":required})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            ));
+            // list_<table>
+            let filter_props: serde_json::Map<String, serde_json::Value> = cfg
+                .columns
+                .iter()
+                .filter(|c| !c.is_protected())
+                .map(|c| {
+                    let ty = match c.col_type {
+                        crate::config::ColumnType::Int | crate::config::ColumnType::Int64 => {
+                            "integer"
+                        }
+                        crate::config::ColumnType::Float => "number",
+                        crate::config::ColumnType::Boolean => "boolean",
+                        _ => "string",
+                    };
+                    (c.name.clone(), serde_json::json!({"type": ty}))
+                })
+                .collect();
+            tools.push(Tool::new(
+                format!("list_{name}"),
+                format!("List {name} rows with optional equality filter. {prompt}"),
+                Arc::new(serde_json::json!({
+                    "type":"object",
+                    "properties":{
+                        "filter":{"type":"object","properties":filter_props},
+                        "limit":{"type":"integer","description":"Max rows (clamped by server limits)"},
+                        "offset":{"type":"integer"}
+                    }
+                }).as_object().unwrap().clone()),
+            ));
+        }
+        for idx in &self.config.search_indexes {
+            if !search_tool_available(idx, self.config.elasticsearch.is_some()) {
+                continue;
+            }
+            tools.push(Tool::new(
+                format!("search_{}", idx.index),
+                format!(
+                    "Full-text search over {} ({}).",
+                    idx.index, idx.graphql_type
+                ),
+                Arc::new(
+                    serde_json::json!({
+                        "type":"object",
+                        "properties":{
+                            "query":{"type":"string"},
+                            "limit":{"type":"integer"}
+                        }
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            ));
+        }
+        tools
+    }
+
+    async fn call_generated_tool(
+        &self,
+        name: &str,
+        args: serde_json::Map<String, serde_json::Value>,
+        identity: Identity,
+    ) -> Option<Result<CallToolResult, McpError>> {
+        let (kind, target) = if let Some(t) = name.strip_prefix("get_") {
+            ("get", t)
+        } else if let Some(t) = name.strip_prefix("list_") {
+            ("list", t)
+        } else {
+            let t = name.strip_prefix("search_")?;
+            ("search", t)
+        };
+
+        let (query, variables) = if kind == "search" {
+            let idx = self
+                .config
+                .search_indexes
+                .iter()
+                .find(|i| i.index == target)?;
+            let cfg = self.config.tables.get(&idx.graphql_type)?;
+            let cols = visible_columns(cfg).join(" ");
+            let field = format!("search{}", crate::schema::capitalize_first_pub(&idx.index));
+            (
+                format!(
+                    "query($query: String, $limit: Int) {{ {field}(query: $query, limit: $limit) {{ score node {{ {cols} }} }} }}"
+                ),
+                serde_json::json!({
+                    "query": args.get("query").cloned().unwrap_or(serde_json::json!("")),
+                    "limit": args.get("limit").cloned().unwrap_or(serde_json::json!(20)),
+                }),
+            )
+        } else {
+            let cfg = self.config.tables.get(target)?;
+            if !cfg.crud.read {
+                return None;
+            }
+            let cols = visible_columns(cfg).join(" ");
+            if kind == "get" {
+                if cfg.primary_key.len() == 1 {
+                    let pk = &cfg.primary_key[0];
+                    let ty = if pk_is_int(cfg, pk) { "Int" } else { "String" };
+                    (
+                        format!("query($id: {ty}!) {{ {target}(id: $id) {{ {cols} }} }}"),
+                        serde_json::json!({"id": args.get("id").cloned().unwrap_or_default()}),
+                    )
+                } else {
+                    let decls: Vec<String> = cfg
+                        .primary_key
+                        .iter()
+                        .map(|pk| {
+                            format!(
+                                "${pk}: {}!",
+                                if pk_is_int(cfg, pk) { "Int" } else { "String" }
+                            )
+                        })
+                        .collect();
+                    let uses: Vec<String> = cfg
+                        .primary_key
+                        .iter()
+                        .map(|pk| format!("{pk}: ${pk}"))
+                        .collect();
+                    let vars: serde_json::Map<String, serde_json::Value> = cfg
+                        .primary_key
+                        .iter()
+                        .map(|pk| (pk.clone(), args.get(pk).cloned().unwrap_or_default()))
+                        .collect();
+                    (
+                        format!(
+                            "query({}) {{ {target}({}) {{ {cols} }} }}",
+                            decls.join(", "),
+                            uses.join(", ")
+                        ),
+                        serde_json::Value::Object(vars),
+                    )
+                }
+            } else {
+                let caps = crate::schema::capitalize_first_pub(target);
+                (
+                    format!(
+                        "query($filter: {caps}FilterInput, $limit: Int, $offset: Int) {{ {target}List(filter: $filter, limit: $limit, offset: $offset) {{ {cols} }} }}"
+                    ),
+                    serde_json::json!({
+                        "filter": args.get("filter").cloned().unwrap_or(serde_json::Value::Null),
+                        "limit": args.get("limit").cloned().unwrap_or(serde_json::Value::Null),
+                        "offset": args.get("offset").cloned().unwrap_or(serde_json::Value::Null),
+                    }),
+                )
+            }
+        };
+
+        let request = async_graphql::Request::new(query)
+            .variables(async_graphql::Variables::from_json(variables));
+        let resp = crate::schema::execute_guarded(
+            &self.schema,
+            request,
+            identity,
+            &self.config,
+            &format!("mcp:{name}"),
+        )
+        .await;
+        let value = serde_json::to_value(&resp).unwrap_or_default();
+        if let Some(errors) = value.get("errors") {
+            return Some(Err(McpError::internal_error(
+                format!(
+                    "GraphQL errors: {}",
+                    serde_json::to_string_pretty(errors).unwrap_or_default()
+                ),
+                None::<serde_json::Value>,
+            )));
+        }
+        Some(Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string_pretty(&value).unwrap_or_default(),
+        )])))
+    }
 }
 
 impl ServerHandler for MorphisMCPServer {
@@ -405,8 +847,10 @@ impl ServerHandler for MorphisMCPServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
+        let mut tools = self.tool_router.list_all();
+        tools.extend(self.generated_tools());
         Ok(ListToolsResult {
-            tools: self.tool_router.list_all(),
+            tools,
             meta: None,
             next_cursor: None,
         })
@@ -417,6 +861,17 @@ impl ServerHandler for MorphisMCPServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
+        // Typed per-table tools are generated from config, not the router.
+        if self.get_tool(&request.name).is_none() {
+            let identity = identity_from_extensions(&context.extensions);
+            let args = request.arguments.clone().unwrap_or_default();
+            if let Some(result) = self
+                .call_generated_tool(&request.name, args, identity)
+                .await
+            {
+                return result;
+            }
+        }
         if self.get_tool(&request.name).is_none() {
             tracing::warn!(tool = %request.name, "MCP call_tool: unknown tool");
             return Err(McpError::invalid_params(
@@ -437,6 +892,36 @@ pub struct DiscoverTablesArgs {
     /// When false (default), returns overview with column names only — call with detail:true to drill in.
     #[serde(default)]
     pub detail: bool,
+    /// Approximate token budget for the response (chars/4). When exceeded,
+    /// common_queries and prompts are dropped first, then column detail.
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ProposeChangeArgs {
+    pub table: String,
+    /// create | update | delete
+    pub operation: String,
+    #[serde(default)]
+    pub pk: Option<serde_json::Value>,
+    #[serde(default)]
+    pub changes: Option<serde_json::Value>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ListChangeRequestsArgs {
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct ChangeRequestIdArgs {
+    pub id: String,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -550,29 +1035,26 @@ async fn mcp_auth_middleware(
 pub fn build_mcp_router(
     config: Arc<Config>,
     schema: async_graphql::dynamic::Schema,
+    pool: sqlx::Pool<sqlx::Postgres>,
 ) -> Option<axum::Router> {
     let mcp_cfg = config.mcp.as_ref()?;
     if !mcp_cfg.enabled {
         return None;
     }
 
-    let authenticator = mcp_cfg
-        .auth
-        .as_ref()
-        .filter(|a| a.enabled)
-        .map(|a| {
-            crate::auth::authenticator(
-                a.jwt_secret.as_deref(),
-                a.jwks_url.as_deref(),
-                a.issuer.as_deref(),
-                a.audience.as_deref(),
-                true,
-                &a.identity_mappings,
-                a.jwks_url
-                    .as_ref()
-                    .map(|_| config.circuit_breakers.jwks.clone()),
-            )
-        });
+    let authenticator = mcp_cfg.auth.as_ref().filter(|a| a.enabled).map(|a| {
+        crate::auth::authenticator(
+            a.jwt_secret.as_deref(),
+            a.jwks_url.as_deref(),
+            a.issuer.as_deref(),
+            a.audience.as_deref(),
+            true,
+            &a.identity_mappings,
+            a.jwks_url
+                .as_ref()
+                .map(|_| config.circuit_breakers.jwks.clone()),
+        )
+    });
 
     let mcp_state = MCPState { authenticator };
 
@@ -580,7 +1062,14 @@ pub fn build_mcp_router(
         {
             let config = config.clone();
             let schema = schema.clone();
-            move || Ok(MorphisMCPServer::new(config.clone(), schema.clone()))
+            let pool = pool.clone();
+            move || {
+                Ok(MorphisMCPServer::new(
+                    config.clone(),
+                    schema.clone(),
+                    pool.clone(),
+                ))
+            }
         },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
@@ -613,35 +1102,6 @@ fn identity_from_extensions(extensions: &rmcp::model::Extensions) -> Identity {
         .and_then(|parts| parts.extensions.get::<Identity>())
         .cloned()
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_extracted_from_request_extensions() {
-        let (mut parts, _) = axum::http::Request::builder()
-            .uri("/mcp")
-            .body(axum::body::Body::empty())
-            .unwrap()
-            .into_parts();
-        let mut headers = std::collections::HashMap::new();
-        headers.insert("x-tenant-id".to_string(), "tenant-a".to_string());
-        parts.extensions.insert(Identity::from_raw(headers));
-
-        let mut extensions = rmcp::model::Extensions::new();
-        extensions.insert(parts);
-
-        let identity = identity_from_extensions(&extensions);
-        assert_eq!(identity.header_value("x-tenant-id"), Some("tenant-a"));
-    }
-
-    #[test]
-    fn identity_defaults_to_anonymous_when_missing() {
-        let identity = identity_from_extensions(&rmcp::model::Extensions::new());
-        assert_eq!(identity.header_value("x-tenant-id"), None);
-    }
 }
 
 // ── Filter Parsing ──────────────────────────────────────────────
@@ -685,4 +1145,61 @@ fn resolve_named_type(t: &serde_json::Value) -> String {
         return resolve_named_type(&serde_json::Value::Object(of.clone()));
     }
     "unknown".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_extracted_from_request_extensions() {
+        let (mut parts, _) = axum::http::Request::builder()
+            .uri("/mcp")
+            .body(axum::body::Body::empty())
+            .unwrap()
+            .into_parts();
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("x-tenant-id".to_string(), "tenant-a".to_string());
+        parts.extensions.insert(Identity::from_raw(headers));
+
+        let mut extensions = rmcp::model::Extensions::new();
+        extensions.insert(parts);
+
+        let identity = identity_from_extensions(&extensions);
+        assert_eq!(identity.header_value("x-tenant-id"), Some("tenant-a"));
+    }
+
+    #[test]
+    fn search_tool_generated_for_pg_backends_without_es() {
+        use crate::config::{SearchBackend, SearchIndexConfig};
+        let mut idx = SearchIndexConfig {
+            name: "materials".into(),
+            index: "materials".into(),
+            graphql_type: "materials".into(),
+            searchable_fields: vec!["name".into()],
+            join_fields: vec![],
+            allow_raw_es_query: false,
+            backend: SearchBackend::Elasticsearch,
+            vector_column: None,
+            search_column: "search_doc".into(),
+        };
+        // ES backend without ES configured: no tool (query would fail).
+        assert!(!search_tool_available(&idx, false));
+        assert!(search_tool_available(&idx, true));
+        // In-Postgres backends: tool exists with no ES at all.
+        for backend in [
+            SearchBackend::Pgroonga,
+            SearchBackend::Pgvector,
+            SearchBackend::Hybrid,
+        ] {
+            idx.backend = backend;
+            assert!(search_tool_available(&idx, false), "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn identity_defaults_to_anonymous_when_missing() {
+        let identity = identity_from_extensions(&rmcp::model::Extensions::new());
+        assert_eq!(identity.header_value("x-tenant-id"), None);
+    }
 }

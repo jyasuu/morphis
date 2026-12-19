@@ -32,6 +32,18 @@ impl Identity {
         self.headers.get(&name.to_lowercase()).map(String::as_str)
     }
 
+    /// All claim-derived headers (for audit logging; never contains tokens).
+    pub fn headers(&self) -> &HashMap<String, String> {
+        &self.headers
+    }
+
+    /// Best-effort subject label for audit logs.
+    pub fn subject(&self) -> &str {
+        self.header_value("x-user-id")
+            .or_else(|| self.header_value("sub"))
+            .unwrap_or("anonymous")
+    }
+
     /// Consume the identity into its claim-derived headers.
     pub fn into_headers(self) -> HashMap<String, String> {
         self.headers

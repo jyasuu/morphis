@@ -11,13 +11,14 @@ use async_graphql::{
 
 use crate::config::{
     ColumnConfig, ColumnType, Config, LimitsConfig, RelationType, RowFilterConfig, TableConfig,
+    quote_ident,
 };
 
 use super::db;
 use super::relation::{RelKey, RelSpec, RelationLoader, build_filter_suffix, relation_field_value};
-use super::search::apply_row_filters;
+use super::search::{apply_row_filters, is_admin};
 use super::util::{capitalize_first, gql_val, gql_value_to_sql_string, value_as_string};
-use super::where_filter::{build_where_input, extract_column_ops, compile_where, where_input_name};
+use super::where_filter::{build_where_input, compile_where, extract_column_ops, where_input_name};
 use super::{AppContext, Identity};
 
 /// Everything a single table contributes to the GraphQL schema.
@@ -81,7 +82,13 @@ fn build_pk_args(table_config: &TableConfig) -> Vec<(String, String, bool)> {
         table_config
             .primary_key
             .iter()
-            .map(|pk_name| (pk_name.clone(), pk_name.clone(), is_int_col(table_config, pk_name)))
+            .map(|pk_name| {
+                (
+                    pk_name.clone(),
+                    pk_name.clone(),
+                    is_int_col(table_config, pk_name),
+                )
+            })
             .collect()
     } else {
         let pk = &table_config.primary_key[0];
@@ -90,9 +97,10 @@ fn build_pk_args(table_config: &TableConfig) -> Vec<(String, String, bool)> {
 }
 
 fn is_int_col(table_config: &TableConfig, col: &str) -> bool {
-    table_config.columns.iter().any(|c| {
-        c.name == col && matches!(c.col_type, ColumnType::Int | ColumnType::Int64)
-    })
+    table_config
+        .columns
+        .iter()
+        .any(|c| c.name == col && matches!(c.col_type, ColumnType::Int | ColumnType::Int64))
 }
 
 fn scalar_type_name(col_type: &ColumnType) -> &'static str {
@@ -129,7 +137,7 @@ fn related_pk_order(rel_cfg: &TableConfig) -> String {
     rel_cfg
         .primary_key
         .iter()
-        .map(|pk| format!("t.{}", pk))
+        .map(|pk| format!("t.{}", quote_ident(pk)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -141,7 +149,13 @@ fn build_object_type(
 ) -> Object {
     let mut obj = Object::new(&table_config.table);
     for col in &table_config.columns {
-        let field_type = if col.nullable {
+        if col.is_hidden() {
+            continue;
+        }
+        let masked = col.is_masked();
+        let field_type = if masked {
+            TypeRef::named(TypeRef::STRING)
+        } else if col.nullable {
             TypeRef::named(scalar_type_name(&col.col_type))
         } else {
             TypeRef::named_nn(scalar_type_name(&col.col_type))
@@ -161,20 +175,27 @@ fn build_object_type(
                     }
                     _ => Value::Null,
                 };
+                let val = if masked && val != Value::Null {
+                    Value::String("***".to_string())
+                } else if masked {
+                    Value::Null
+                } else {
+                    val
+                };
                 Ok(Some(FieldValue::value(val)))
             })
         }));
     }
 
     for rel in &table_config.relations {
-        let Some(rel_cfg) = all_tables.get(
-            type_map
-                .get(&rel.table)
-                .map(String::as_str)
-                .unwrap_or(""),
-        ) else {
+        let Some(rel_cfg) =
+            all_tables.get(type_map.get(&rel.table).map(String::as_str).unwrap_or(""))
+        else {
             continue;
         };
+        if !rel_cfg.crud.read {
+            continue;
+        }
         let return_type_name = type_map.get(&rel.table).cloned().unwrap_or_default();
         let rel_row_filters = rel_cfg.row_filters.clone();
         obj = obj.field(build_relation_field(
@@ -236,12 +257,9 @@ fn build_relation_field(
                 })
                 .collect::<Vec<_>>();
 
+            let identity = ctx.data::<Identity>().cloned().unwrap_or_default();
             let (filter_suffix, filter_params) =
-                if let Ok(identity) = ctx.data::<Identity>() {
-                    build_filter_suffix(identity, &row_filters, fk.len())
-                } else {
-                    (String::new(), Vec::new())
-                };
+                build_filter_suffix(&identity, &row_filters, fk.len());
 
             let spec = RelSpec {
                 table: rel_table,
@@ -257,9 +275,10 @@ fn build_relation_field(
                 .data::<DataLoader<RelationLoader>>()
                 .map_err(|_| async_graphql::Error::new("internal context missing"))?;
 
-            let mut children = loader.load_many(vec![key.clone()]).await.map_err(|e| {
-                async_graphql::Error::new(e.message)
-            })?;
+            let mut children = loader
+                .load_many(vec![key.clone()])
+                .await
+                .map_err(|e| async_graphql::Error::new(e.message))?;
             let items = children.remove(&key).unwrap_or_default();
 
             Ok(relation_field_value(items, is_list))
@@ -277,13 +296,12 @@ fn build_update_input(name: &str, table_config: &TableConfig) -> InputObject {
     build_input_object(&format!("Update{}Input", name), table_config, true)
 }
 
-fn build_input_object(
-    name: &str,
-    table_config: &TableConfig,
-    all_nullable: bool,
-) -> InputObject {
+fn build_input_object(name: &str, table_config: &TableConfig, all_nullable: bool) -> InputObject {
     let mut input = InputObject::new(name);
     for col in &table_config.columns {
+        if col.is_protected() {
+            continue;
+        }
         let is_pk = table_config.primary_key.contains(&col.name);
         if !all_nullable && is_pk && col.auto_increment {
             continue;
@@ -302,6 +320,9 @@ fn build_input_object(
 fn build_filter_input(name: &str, table_config: &TableConfig) -> InputObject {
     let mut input = InputObject::new(format!("{}FilterInput", name));
     for col in &table_config.columns {
+        if col.is_protected() {
+            continue;
+        }
         input = input.field(InputValue::new(
             col.name.clone(),
             TypeRef::named(scalar_type_name(&col.col_type)),
@@ -334,7 +355,7 @@ fn build_single_query_field(
                 let (where_clauses, mut params) = pk_where_clauses(&pk_args, &ctx, 1)?;
                 let mut sql = format!(
                     "SELECT row_to_json(t)::text FROM (SELECT * FROM {} WHERE {}",
-                    table_name,
+                    quote_ident(&table_name),
                     where_clauses.join(" AND ")
                 );
                 if let Ok(identity) = ctx.data::<Identity>() {
@@ -370,10 +391,16 @@ fn build_list_query_field(name: &str, table_config: &TableConfig, limits: &Limit
     let col_names: Vec<String> = table_config
         .columns
         .iter()
+        .filter(|c| !c.is_protected())
         .map(|c| c.name.clone())
         .collect();
     let row_filters = table_config.row_filters.clone();
-    let pk_order = table_config.primary_key.join(", ");
+    let pk_order = table_config
+        .primary_key
+        .iter()
+        .map(|pk| quote_ident(pk))
+        .collect::<Vec<_>>()
+        .join(", ");
     let table_cfg = table_config.clone();
     let limits = limits.clone();
 
@@ -404,7 +431,7 @@ fn build_list_query_field(name: &str, table_config: &TableConfig, limits: &Limit
 
                 let mut sql = format!(
                     "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT * FROM {}",
-                    table_name
+                    quote_ident(&table_name)
                 );
                 let mut params: Vec<String> = Vec::new();
                 let mut conditions: Vec<String> = Vec::new();
@@ -445,7 +472,7 @@ fn build_list_query_field(name: &str, table_config: &TableConfig, limits: &Limit
                             let parts: Vec<&str> = seg.split_whitespace().collect();
                             match parts.as_slice() {
                                 [col] if col_names.contains(&col.to_string()) => {
-                                    Some(seg.to_string())
+                                    Some(quote_ident(col))
                                 }
                                 [col, dir]
                                     if col_names.contains(&col.to_string())
@@ -454,7 +481,11 @@ fn build_list_query_field(name: &str, table_config: &TableConfig, limits: &Limit
                                             "ASC" | "DESC" | "asc" | "desc"
                                         ) =>
                                 {
-                                    Some(seg.to_string())
+                                    Some(format!(
+                                        "{} {}",
+                                        quote_ident(col),
+                                        dir.to_uppercase()
+                                    ))
                                 }
                                 _ => None,
                             }
@@ -515,6 +546,9 @@ fn create_column_binds(
     let mut params = Vec::new();
     let mut casts = Vec::new();
     for col in columns {
+        if col.is_protected() {
+            continue;
+        }
         if auto_set_columns.contains(&col.name.as_str()) {
             continue;
         }
@@ -539,6 +573,7 @@ fn update_column_binds(
 ) -> Vec<(String, Option<String>, &'static str)> {
     columns
         .iter()
+        .filter(|col| !col.is_protected())
         .filter_map(|col| {
             let val = input.get(&col.name)?;
             let cast = sql_cast(&col.col_type);
@@ -604,20 +639,121 @@ fn build_create_field(name_caps: &str, table_config: &TableConfig) -> Field {
                     }
                 }
 
+                // Scope check: the new row must land inside the caller's
+                // row-filter scope. Column filters must match the identity
+                // header (auto-set already filled it); a missing header or
+                // an out-of-scope value is denied (admin excepted).
+                // Subquery filters are verified against the permission
+                // source below, once the pool is available.
+                let identity = ctx.data::<Identity>().cloned().unwrap_or_default();
+                if !row_filters.is_empty() && !is_admin(&identity) {
+                    for rf in &row_filters {
+                        if let RowFilterConfig::ColumnFilter {
+                            column, from_header, ..
+                        } = rf
+                        {
+                            let expected = identity
+                                .header_value(from_header)
+                                .filter(|v| !v.is_empty())
+                                .ok_or_else(|| {
+                                    async_graphql::Error::new(format!(
+                                        "missing identity header '{from_header}' required by row filter"
+                                    ))
+                                })?;
+                            let actual = columns
+                                .iter()
+                                .position(|c| c == column)
+                                .and_then(|i| params.get(i))
+                                .map(String::as_str);
+                            if actual != Some(expected) {
+                                return Err(async_graphql::Error::new(format!(
+                                    "column '{column}' must be within your row-filter scope"
+                                )));
+                            }
+                        }
+                    }
+                }
+
                 let placeholders: Vec<String> = (1..=params.len())
                     .map(|i| format!("${}{}", i, casts[i - 1]))
                     .collect();
 
                 let sql = format!(
                     "WITH ins AS (INSERT INTO {} ({}) VALUES ({}) RETURNING *) SELECT row_to_json(ins)::text FROM ins",
-                    table_name,
-                    columns.join(", "),
+                    quote_ident(&table_name),
+                    columns
+                        .iter()
+                        .map(|c| quote_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", "),
                     placeholders.join(", ")
                 );
 
                 let app_ctx = ctx
                     .data::<std::sync::Arc<AppContext>>()
                     .map_err(|_| async_graphql::Error::new("internal context missing"))?;
+                // Subquery row filters: verify the candidate row against
+                // the permission source before inserting.
+                if !is_admin(&identity) {
+                    for rf in &row_filters {
+                        if let RowFilterConfig::SubqueryFilter {
+                            from_header,
+                            columns: filter_columns,
+                            match_columns,
+                            from_source,
+                            user_column,
+                            ..
+                        } = rf
+                        {
+                            let user = identity
+                                .header_value(from_header)
+                                .filter(|v| !v.is_empty())
+                                .ok_or_else(|| {
+                                    async_graphql::Error::new(format!(
+                                        "missing identity header '{from_header}' required by row filter"
+                                    ))
+                                })?;
+                            let mut clauses = vec![format!("{} = $1", quote_ident(user_column))];
+                            let mut binds = vec![user.to_string()];
+                            for (col, mcol) in filter_columns.iter().zip(match_columns.iter()) {
+                                let value = columns
+                                    .iter()
+                                    .position(|c| c == col)
+                                    .and_then(|i| params.get(i))
+                                    .ok_or_else(|| {
+                                        async_graphql::Error::new(format!(
+                                            "column '{col}' is required by row filter scope"
+                                        ))
+                                    })?;
+                                binds.push(value.clone());
+                                clauses.push(format!("{}::text = ${}", quote_ident(mcol), binds.len()));
+                            }
+                            let check_sql = format!(
+                                "SELECT EXISTS(SELECT 1 FROM {} WHERE {}) AS ok",
+                                quote_ident(from_source),
+                                clauses.join(" AND ")
+                            );
+                            let rows = db::fetch_rows(
+                                &app_ctx.pool,
+                                &format!(
+                                    "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM ({check_sql}) t"
+                                ),
+                                &db::text_binds(&binds),
+                            )
+                            .await?;
+                            let allowed = rows
+                                .first()
+                                .and_then(|r| r.get("ok"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if !allowed {
+                                return Err(async_graphql::Error::new(
+                                    "new row would fall outside your row-filter scope",
+                                ));
+                            }
+                        }
+                    }
+                }
                 match db::fetch_json(&app_ctx.pool, &sql, &db::text_binds(&params)).await {
                     Ok(Some(row)) => {
                         tracing::info!(table = %table_name, "Created row");
@@ -669,14 +805,56 @@ fn build_update_field(
                     .ok_or_else(|| async_graphql::Error::new("input is required"))?;
                 let obj = input.object()?;
 
+                // A scoped identity must not move a row out of its scope by
+                // rewriting a row-filter column (e.g. tenant_id = other).
+                // Column filters may be restated with the same value;
+                // subquery-filter columns cannot be changed while scoped.
+                if let Ok(identity) = ctx.data::<Identity>() {
+                    for rf in &row_filters {
+                        match rf {
+                            RowFilterConfig::ColumnFilter {
+                                column,
+                                from_header,
+                                ..
+                            } => {
+                                if let Some(expected) = identity.header_value(from_header)
+                                    && let Some(val) = obj.get(column)
+                                    && (val.is_null() || value_as_string(&val) != expected)
+                                {
+                                    return Err(async_graphql::Error::new(format!(
+                                        "column '{column}' is scoped by row filter and cannot be changed"
+                                    )));
+                                }
+                            }
+                            RowFilterConfig::SubqueryFilter {
+                                from_header,
+                                columns,
+                                ..
+                            } => {
+                                if identity.header_value(from_header).is_some()
+                                    && columns.iter().any(|c| obj.get(c).is_some())
+                                {
+                                    return Err(async_graphql::Error::new(
+                                        "row-filter columns cannot be changed by a scoped identity",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut set_clauses = Vec::new();
                 let mut params = Vec::new();
 
                 for (column, param, cast) in update_column_binds(&table_config.columns, &obj) {
                     match param {
-                        None => set_clauses.push(format!("{column} = NULL")),
+                        None => set_clauses.push(format!("{} = NULL", quote_ident(&column))),
                         Some(v) => {
-                            set_clauses.push(format!("{column} = ${}{cast}", params.len() + 1));
+                            set_clauses.push(format!(
+                                "{} = ${}{cast}",
+                                quote_ident(&column),
+                                params.len() + 1
+                            ));
                             params.push(v);
                         }
                     }
@@ -688,7 +866,7 @@ fn build_update_field(
 
                 let mut sql = format!(
                     "WITH upd AS (UPDATE {} SET {} WHERE {}",
-                    table_name,
+                    quote_ident(&table_name),
                     set_clauses.join(", "),
                     where_clauses.join(" AND "),
                 );
@@ -755,7 +933,7 @@ fn build_delete_field(
                 let (where_clauses, mut params) = pk_where_clauses(&pk_args, &ctx, 1)?;
                 let mut sql = format!(
                     "WITH del AS (DELETE FROM {} WHERE {}",
-                    table_name,
+                    quote_ident(&table_name),
                     where_clauses.join(" AND ")
                 );
                 if let Ok(identity) = ctx.data::<Identity>() {
@@ -815,11 +993,15 @@ fn pk_where_clauses(
                 .and_then(|v| v.string().ok())
                 .map(String::from)
         };
-        let val = val.ok_or_else(|| {
-            async_graphql::Error::new(format!("{} is required", arg_name))
-        })?;
+        let val =
+            val.ok_or_else(|| async_graphql::Error::new(format!("{} is required", arg_name)))?;
         let cast = if *is_int { "::int" } else { "" };
-        where_clauses.push(format!("{} = ${}{}", col_name, start + i, cast));
+        where_clauses.push(format!(
+            "{} = ${}{}",
+            quote_ident(col_name),
+            start + i,
+            cast
+        ));
         params.push(val);
     }
     Ok((where_clauses, params))
@@ -858,7 +1040,12 @@ fn build_filter_clauses(
             FilterValue::Float(f) => (f.to_string(), "::double precision"),
             FilterValue::Bool(b) => (b.to_string(), "::boolean"),
         };
-        clauses.push(format!("{} = ${}{}", key, params.len() + 1, cast));
+        clauses.push(format!(
+            "{} = ${}{}",
+            quote_ident(&key),
+            params.len() + 1,
+            cast
+        ));
         params.push(param);
     }
 
@@ -910,6 +1097,7 @@ mod tests {
                     default: None,
                     prompt: None,
                     examples: None,
+                    mask: None,
                 },
                 crate::config::ColumnConfig {
                     name: "code".into(),
@@ -920,6 +1108,7 @@ mod tests {
                     default: None,
                     prompt: None,
                     examples: None,
+                    mask: None,
                 },
             ],
             primary_key: primary_key.iter().map(|s| s.to_string()).collect(),
@@ -934,13 +1123,19 @@ mod tests {
     #[test]
     fn pk_args_single_pk_aliased_to_id() {
         let cfg = table_config(vec!["id"]);
-        assert_eq!(build_pk_args(&cfg), vec![("id".to_string(), "id".to_string(), true)]);
+        assert_eq!(
+            build_pk_args(&cfg),
+            vec![("id".to_string(), "id".to_string(), true)]
+        );
     }
 
     #[test]
     fn pk_args_string_pk_not_int() {
         let cfg = table_config(vec!["code"]);
-        assert_eq!(build_pk_args(&cfg), vec![("id".to_string(), "code".to_string(), false)]);
+        assert_eq!(
+            build_pk_args(&cfg),
+            vec![("id".to_string(), "code".to_string(), false)]
+        );
     }
 
     #[test]
@@ -981,7 +1176,7 @@ mod tests {
     fn filter_clauses_string() {
         let pairs = vec![("name".to_string(), FilterValue::String("test".into()))];
         let (sql, params) = build_filter_clauses(pairs, &allowed(&["name"]));
-        assert_eq!(sql, "name = $1");
+        assert_eq!(sql, "\"name\" = $1");
         assert_eq!(params, vec!["test"]);
     }
 
@@ -993,7 +1188,7 @@ mod tests {
         // text" (verified against a live Postgres instance).
         let pairs = vec![("feature_id".to_string(), FilterValue::Int(3))];
         let (sql, params) = build_filter_clauses(pairs, &allowed(&["feature_id"]));
-        assert_eq!(sql, "feature_id = $1::bigint");
+        assert_eq!(sql, "\"feature_id\" = $1::bigint");
         assert_eq!(params, vec!["3"]);
     }
 
@@ -1001,7 +1196,7 @@ mod tests {
     fn filter_clauses_float() {
         let pairs = vec![("price".to_string(), FilterValue::Float(3.5))];
         let (sql, params) = build_filter_clauses(pairs, &allowed(&["price"]));
-        assert_eq!(sql, "price = $1::double precision");
+        assert_eq!(sql, "\"price\" = $1::double precision");
         assert_eq!(params, vec!["3.5"]);
     }
 
@@ -1009,7 +1204,7 @@ mod tests {
     fn filter_clauses_bool() {
         let pairs = vec![("active".to_string(), FilterValue::Bool(true))];
         let (sql, params) = build_filter_clauses(pairs, &allowed(&["active"]));
-        assert_eq!(sql, "active = $1::boolean");
+        assert_eq!(sql, "\"active\" = $1::boolean");
         assert_eq!(params, vec!["true"]);
     }
 
@@ -1023,7 +1218,7 @@ mod tests {
         let (sql, params) = build_filter_clauses(pairs, &allowed(&["name", "feature_id", "flag"]));
         assert_eq!(
             sql,
-            "name = $1 AND feature_id = $2::bigint AND flag = $3::boolean"
+            "\"name\" = $1 AND \"feature_id\" = $2::bigint AND \"flag\" = $3::boolean"
         );
         assert_eq!(params, vec!["n", "7", "false"]);
     }
@@ -1035,7 +1230,7 @@ mod tests {
             ("INJECTION".to_string(), FilterValue::String("evil".into())),
         ];
         let (sql, params) = build_filter_clauses(pairs, &allowed(&["name"]));
-        assert_eq!(sql, "name = $1");
+        assert_eq!(sql, "\"name\" = $1");
         assert_eq!(params, vec!["n"]);
     }
 

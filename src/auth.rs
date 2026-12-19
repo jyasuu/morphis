@@ -28,7 +28,7 @@ pub fn authenticator(
         audience: audience.map(str::to_string),
         require_exp_secret,
         require_exp_jwks: true,
-        validate_audience: false,
+        validate_audience: audience.is_some(),
         identity_mappings: identity_mappings
             .iter()
             .map(|m| IdentityMapping {
@@ -51,8 +51,5 @@ pub async fn validate_identity(
     authenticator: &Authenticator,
     token: &str,
 ) -> Result<Identity, String> {
-    authenticator
-        .authenticate(token)
-        .await
-        .map_err(|e| e.0)
+    authenticator.authenticate(token).await.map_err(|e| e.0)
 }

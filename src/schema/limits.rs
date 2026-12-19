@@ -176,10 +176,16 @@ mod tests {
 
     #[test]
     fn introspection_roots_are_exempt_but_data_fields_beside_them_count() {
-        assert_eq!(depth_of("{ __schema { types { fields { type { ofType { name } } } } } }"), 0);
+        assert_eq!(
+            depth_of("{ __schema { types { fields { type { ofType { name } } } } } }"),
+            0
+        );
         assert_eq!(depth_of("{ __type(name: \"X\") { name } a { b } }"), 2);
         // Exempt even when reached through a fragment on the root.
-        assert_eq!(depth_of("{ ...Q } fragment Q on Query { __schema { types { name } } }"), 0);
+        assert_eq!(
+            depth_of("{ ...Q } fragment Q on Query { __schema { types { name } } }"),
+            0
+        );
     }
 
     #[test]
@@ -189,7 +195,9 @@ mod tests {
 
     #[test]
     fn fragment_cycles_terminate() {
-        let d = depth_of("{ a { ...F } } fragment F on T { b { ...G } } fragment G on T { c { ...F } }");
+        let d = depth_of(
+            "{ a { ...F } } fragment F on T { b { ...G } } fragment G on T { c { ...F } }",
+        );
         assert!(d >= 3);
     }
 
@@ -198,7 +206,10 @@ mod tests {
         // 2^20 paths if expanded naively; memoised it is linear.
         let mut q = String::from("{ a { ...F0 } }");
         for i in 0..20 {
-            q.push_str(&format!(" fragment F{i} on T {{ x {{ ...F{n} }} y {{ ...F{n} }} }}", n = i + 1));
+            q.push_str(&format!(
+                " fragment F{i} on T {{ x {{ ...F{n} }} y {{ ...F{n} }} }}",
+                n = i + 1
+            ));
         }
         q.push_str(" fragment F20 on T { leaf }");
         assert_eq!(depth_of(&q), 1 + 20 + 1);

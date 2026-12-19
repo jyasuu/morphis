@@ -5,12 +5,12 @@ use async_graphql::dynamic::FieldValue;
 use serde_json::Value;
 use sqlx::{Pool, Postgres};
 
-use crate::config::RowFilterConfig;
+use crate::config::{RowFilterConfig, quote_ident};
 
+use super::Identity;
 use super::db;
 use super::search::apply_row_filters;
 use super::util::gql_val;
-use super::Identity;
 
 /// Everything the loader needs to serve one relation, shared by every parent
 /// row in the same request and identity scope.
@@ -86,10 +86,10 @@ pub(crate) fn build_batch_query(spec: &RelSpec) -> String {
     let fk_exprs: Vec<String> = spec
         .foreign_fields
         .iter()
-        .map(|f| format!("{}::text", f))
+        .map(|f| format!("{}::text", quote_ident(f)))
         .collect();
     let where_clause = if fk_count == 1 {
-        format!("{}::text = ANY($1)", spec.foreign_fields[0])
+        format!("{}::text = ANY($1)", quote_ident(&spec.foreign_fields[0]))
     } else {
         let array_params = (1..=fk_count)
             .map(|i| format!("${}::text[]", i))
@@ -109,7 +109,7 @@ pub(crate) fn build_batch_query(spec: &RelSpec) -> String {
     format!(
         "SELECT ARRAY[{fk_list}] AS __fk, COALESCE(json_agg(row_to_json(t){order}), '[]'::json)::text AS __children FROM (SELECT * FROM {table} WHERE {where_clause}{filter_suffix}) t GROUP BY ARRAY[{fk_list}]",
         fk_list = fk_exprs.join(", "),
-        table = spec.table,
+        table = quote_ident(&spec.table),
         where_clause = where_clause,
         filter_suffix = spec.filter_suffix,
         order = order,
@@ -118,7 +118,10 @@ pub(crate) fn build_batch_query(spec: &RelSpec) -> String {
 
 /// Shape loaded children into the GraphQL field value: a list for has_many, the
 /// first row (or null) for belongs_to / has_one.
-pub(crate) fn relation_field_value(items: Vec<Value>, is_list: bool) -> Option<FieldValue<'static>> {
+pub(crate) fn relation_field_value(
+    items: Vec<Value>,
+    is_list: bool,
+) -> Option<FieldValue<'static>> {
     if is_list {
         let items: Vec<FieldValue> = items
             .into_iter()
@@ -200,7 +203,11 @@ mod tests {
             table: table.into(),
             foreign_fields: vec![foreign.into()],
             is_list,
-            order_by: if is_list { "t.pk1, t.pk2".into() } else { String::new() },
+            order_by: if is_list {
+                "t.pk1, t.pk2".into()
+            } else {
+                String::new()
+            },
             filter_suffix: String::new(),
             filter_params: vec![],
         }
@@ -210,7 +217,7 @@ mod tests {
     fn batch_query_single_fk_uses_any() {
         let s = spec("sizes", "mat_no", true);
         let sql = build_batch_query(&s);
-        assert!(sql.contains("FROM (SELECT * FROM sizes WHERE mat_no::text = ANY($1)) t"));
+        assert!(sql.contains("FROM (SELECT * FROM \"sizes\" WHERE \"mat_no\"::text = ANY($1)) t"));
         assert!(sql.contains("AS __fk"));
         assert!(sql.contains("json_agg(row_to_json(t) ORDER BY t.pk1, t.pk2)"));
     }
@@ -219,7 +226,7 @@ mod tests {
     fn batch_query_belongs_to_has_no_order() {
         let s = spec("materials", "mat_no", false);
         let sql = build_batch_query(&s);
-        assert!(sql.contains("WHERE mat_no::text = ANY($1)"));
+        assert!(sql.contains("WHERE \"mat_no\"::text = ANY($1)"));
         assert!(!sql.contains("ORDER BY"), "belongs_to must not order");
     }
 
@@ -235,18 +242,18 @@ mod tests {
         };
         let sql = build_batch_query(&s);
         assert!(sql.contains(
-            "(a::text, b::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))"
+            "(\"a\"::text, \"b\"::text) IN (SELECT * FROM unnest($1::text[], $2::text[]))"
         ));
-        assert!(sql.contains("GROUP BY ARRAY[a::text, b::text]"));
+        assert!(sql.contains("GROUP BY ARRAY[\"a\"::text, \"b\"::text]"));
     }
 
     #[test]
     fn batch_query_embeds_filter_suffix_after_fk() {
         let mut s = spec("sizes", "mat_no", true);
-        s.filter_suffix = " AND tenant_id = $2".into();
+        s.filter_suffix = " AND \"tenant_id\" = $2".into();
         s.filter_params = vec!["tenant-a".into()];
         let sql = build_batch_query(&s);
-        assert!(sql.contains("WHERE mat_no::text = ANY($1) AND tenant_id = $2"));
+        assert!(sql.contains("WHERE \"mat_no\"::text = ANY($1) AND \"tenant_id\" = $2"));
     }
 
     #[test]
@@ -275,7 +282,7 @@ mod tests {
     fn filter_suffix_offsets_params_after_fk_binds() {
         let identity = identity_with("x-tenant-id", "tenant-a");
         let (suffix, params) = build_filter_suffix(&identity, &[column_filter()], 1);
-        assert_eq!(suffix, " AND tenant_id = $2");
+        assert_eq!(suffix, " AND \"tenant_id\" = $2");
         assert_eq!(params, vec!["tenant-a"]);
     }
 
@@ -283,14 +290,15 @@ mod tests {
     fn filter_suffix_offsets_composite_fk() {
         let identity = identity_with("x-tenant-id", "tenant-b");
         let (suffix, params) = build_filter_suffix(&identity, &[column_filter()], 2);
-        assert_eq!(suffix, " AND tenant_id = $3");
+        assert_eq!(suffix, " AND \"tenant_id\" = $3");
         assert_eq!(params, vec!["tenant-b"]);
     }
 
     #[test]
-    fn filter_suffix_noop_without_identity_match() {
+    fn filter_suffix_denies_without_identity_match() {
+        // Fail-closed: missing identity header denies all related rows.
         let (suffix, params) = build_filter_suffix(&Identity::default(), &[column_filter()], 1);
-        assert_eq!(suffix, "");
+        assert_eq!(suffix, " AND 1 = 0");
         assert!(params.is_empty());
     }
 

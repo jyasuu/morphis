@@ -1,0 +1,27 @@
+# 5-minute demo: PostgreSQL + morphis only (Elasticsearch optional/off).
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: morphis_demo
+      POSTGRES_DB: morphis
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql
+  app:
+    build: .
+    environment:
+      MORPHIS_CONFIG: /app/config.yaml
+    ports: ["4000:4000"]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./config.demo.yaml:/app/config.yaml:ro

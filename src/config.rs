@@ -3,6 +3,10 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// Config format version. Current: 1. Missing = legacy (pre-versioning),
+    /// accepted with a migration hint; newer than supported is an error.
+    #[serde(default)]
+    pub schema_version: Option<u32>,
     pub database: DatabaseConfig,
     pub server: ServerConfig,
     pub tables: HashMap<String, TableConfig>,
@@ -18,6 +22,201 @@ pub struct Config {
     pub circuit_breakers: CircuitBreakersConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
+    /// Optional external semantic-definition file merged over `tables`
+    /// (prompts/examples/common_queries), versioned separately from
+    /// connection settings. See docs/semantic-layer.md.
+    #[serde(default)]
+    pub semantic_file: Option<String>,
+    /// Opt-in: name of a semantic document stored in
+    /// `morphis.semantic_definitions` (written by
+    /// `morphis semantic export --store <name>`). When set, the server
+    /// loads it at startup and applies it over the config (after
+    /// `semantic_file`). Unset (default) = database store never read.
+    #[serde(default)]
+    pub semantic_store: Option<String>,
+    #[serde(default)]
+    pub events: EventsConfig,
+    #[serde(default)]
+    pub quality: QualityConfig,
+    #[serde(default)]
+    pub approvals: ApprovalsConfig,
+    #[serde(default)]
+    pub rls: RlsConfig,
+}
+
+/// Native PostgreSQL row-level security integration. When enabled, every
+/// query runs in a transaction with `SET LOCAL ROLE` and
+/// `set_config('app.*', identity, true)`, so policies see the caller and the
+/// pooled connection never retains identity. Existing row_filters still
+/// apply on top (AND).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RlsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Role to SET LOCAL ROLE to (must not have BYPASSRLS).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// identity header -> Postgres setting, e.g. {x-tenant-id: app.tenant_id}
+    #[serde(default)]
+    pub settings: std::collections::HashMap<String, String>,
+    /// Refuse to start if the connection role is superuser/BYPASSRLS.
+    /// Default true: RLS that silently does not apply is worse than not
+    /// starting. Set false only for deliberate local experiments.
+    #[serde(default = "default_true")]
+    pub fail_on_bypass: bool,
+}
+
+/// Agent write-approval flow (changesets). When enabled, agents propose
+/// writes via MCP instead of mutating directly.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApprovalsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Proposer cannot approve their own change.
+    #[serde(default = "default_true")]
+    pub four_eyes: bool,
+    #[serde(default = "default_ttl_hours")]
+    pub ttl_hours: u64,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub auto_approve: Vec<AutoApproveRule>,
+    /// Roles (x-role header) allowed to approve/reject. Empty = any
+    /// identified caller (four-eyes and row-filter scope still apply).
+    #[serde(default)]
+    pub approver_roles: Vec<String>,
+}
+
+impl Default for ApprovalsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            four_eyes: true,
+            ttl_hours: default_ttl_hours(),
+            webhook_url: None,
+            auto_approve: vec![],
+            approver_roles: vec![],
+        }
+    }
+}
+
+fn default_ttl_hours() -> u64 {
+    72
+}
+
+/// Auto-approve matching proposals (all set fields must match).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutoApproveRule {
+    #[serde(default)]
+    pub table: Option<String>,
+    #[serde(default)]
+    pub operation: Option<String>,
+    /// Maximum affected rows (proposals affect 1 row each today).
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// Auto-approving deletes requires this explicit opt-in on top of
+    /// `operation: delete`.
+    #[serde(default)]
+    pub allow_delete: bool,
+}
+
+/// Change-data-capture events over PostgreSQL LISTEN/NOTIFY, republished
+/// as Server-Sent Events on `GET /events`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct EventsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Include the (redacted) row payload in SSE events. Default false:
+    /// events carry only table/op/pk, so a subscriber never receives row
+    /// data outside its scope.
+    #[serde(default)]
+    pub include_row: bool,
+    #[serde(default = "default_events_channel")]
+    pub channel: String,
+    #[serde(default)]
+    pub alerts: Vec<AlertRule>,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            include_row: false,
+            channel: default_events_channel(),
+            alerts: vec![],
+        }
+    }
+}
+
+fn default_events_channel() -> String {
+    "morphis_changes".to_string()
+}
+
+/// Threshold alert evaluated against each change event's row payload,
+/// e.g. `{table: inventory, column: qty, op: lt, threshold: 10}`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlertRule {
+    pub table: String,
+    pub column: String,
+    pub op: String,
+    pub threshold: f64,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QualityConfig {
+    /// Background check interval; 0 = manual only (MCP tool / GraphQL / CLI).
+    #[serde(default)]
+    pub interval_secs: u64,
+    /// Null-rate above this fraction is reported as a warning.
+    #[serde(default = "default_null_rate_warn")]
+    pub null_rate_warn: f64,
+}
+
+fn default_null_rate_warn() -> f64 {
+    0.5
+}
+
+impl Default for QualityConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 0,
+            null_rate_warn: default_null_rate_warn(),
+        }
+    }
+}
+
+/// Enterprise guardrails applied uniformly to the GraphQL and MCP surfaces.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecurityConfig {
+    /// When true, no mutation fields are generated at all.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Emit one structured audit event per executed operation.
+    #[serde(default = "default_true")]
+    pub audit_log: bool,
+    /// Browser origins allowed by CORS. Empty (default) = same-origin
+    /// only; list exact origins (e.g. "https://admin.example.com") to
+    /// allow cross-origin browser calls.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            read_only: false,
+            audit_log: true,
+            cors_allowed_origins: vec![],
+        }
+    }
 }
 
 /// Request guardrails for the GraphQL surface. Every field has a default, so
@@ -38,6 +237,16 @@ pub struct LimitsConfig {
     /// Hard ceiling for any caller-supplied `limit` (list and search).
     #[serde(default = "default_max_limit")]
     pub max_limit: u64,
+    /// Wall-clock ceiling for one operation; 0 disables the timeout.
+    #[serde(default = "default_query_timeout_ms")]
+    pub query_timeout_ms: u64,
+    /// Estimated-cost ceiling (selected fields + list multipliers); 0 disables.
+    #[serde(default = "default_max_cost")]
+    pub max_cost: u64,
+    /// Max over-fetch rounds when PG re-validation filters ES hits and the
+    /// page needs backfilling from further ES cursor positions.
+    #[serde(default = "default_max_overfetch_rounds")]
+    pub max_overfetch_rounds: usize,
 }
 
 fn default_max_depth() -> usize {
@@ -56,6 +265,18 @@ fn default_max_limit() -> u64 {
     1000
 }
 
+fn default_query_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_max_cost() -> u64 {
+    10_000
+}
+
+fn default_max_overfetch_rounds() -> usize {
+    5
+}
+
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
@@ -63,6 +284,9 @@ impl Default for LimitsConfig {
             max_complexity: default_max_complexity(),
             default_limit: default_default_limit(),
             max_limit: default_max_limit(),
+            query_timeout_ms: default_query_timeout_ms(),
+            max_cost: default_max_cost(),
+            max_overfetch_rounds: default_max_overfetch_rounds(),
         }
     }
 }
@@ -96,6 +320,29 @@ pub struct SearchIndexConfig {
     pub join_fields: Vec<SearchJoinConfig>,
     #[serde(default)]
     pub allow_raw_es_query: bool,
+    /// Search backend for this index. Default keeps existing ES behaviour.
+    #[serde(default)]
+    pub backend: SearchBackend,
+    /// pgvector embedding column (pgvector/hybrid backends).
+    #[serde(default)]
+    pub vector_column: Option<String>,
+    /// PGroonga indexed text column (pgroonga/hybrid backends).
+    #[serde(default = "default_search_column")]
+    pub search_column: String,
+}
+
+fn default_search_column() -> String {
+    "search_doc".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchBackend {
+    #[default]
+    Elasticsearch,
+    Pgroonga,
+    Pgvector,
+    Hybrid,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -217,7 +464,9 @@ fn default_half_open_max() -> u64 {
 }
 
 impl CircuitBreakerInstanceConfig {
-    pub fn to_circuit_breaker_config(&self) -> identity_auth::circuit_breaker::CircuitBreakerConfig {
+    pub fn to_circuit_breaker_config(
+        &self,
+    ) -> identity_auth::circuit_breaker::CircuitBreakerConfig {
         use std::time::Duration;
         identity_auth::circuit_breaker::CircuitBreakerConfig {
             failure_threshold: self.failure_threshold,
@@ -372,6 +621,30 @@ pub struct ColumnConfig {
     pub prompt: Option<String>,
     #[serde(default)]
     pub examples: Option<Vec<String>>,
+    /// Sensitive-column handling: `hide` removes the column from every API
+    /// surface; `mask` exposes it only as the literal "***".
+    #[serde(default)]
+    pub mask: Option<MaskMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    Hide,
+    Mask,
+}
+
+impl ColumnConfig {
+    pub fn is_hidden(&self) -> bool {
+        self.mask == Some(MaskMode::Hide)
+    }
+    pub fn is_masked(&self) -> bool {
+        self.mask == Some(MaskMode::Mask)
+    }
+    /// Columns that must never be filterable/writable through the API.
+    pub fn is_protected(&self) -> bool {
+        self.mask.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -442,18 +715,103 @@ pub enum RelationType {
     BelongsTo,
 }
 
+/// Quote a SQL identifier for interpolation into a query string: wrap in
+/// double quotes and double any embedded quote (Postgres escaping). This is
+/// defence in depth — config identifiers are also allowlist-validated at
+/// load time (see `validate`), so a quoted name here should already be a
+/// plain identifier. A dotted name is quoted per part (`"schema"."table"`).
+pub fn quote_ident(name: &str) -> String {
+    name.split('.')
+        .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// A plain SQL/GraphQL identifier: `[A-Za-z_][A-Za-z0-9_]*`. Anything else
+/// (quotes, semicolons, whitespace, dashes, leading digit) is rejected at
+/// config load so it can never reach SQL string interpolation.
+pub fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn check_ident(ctx: &str, name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_valid_identifier(name),
+        "invalid identifier {name:?} in {ctx}: must match [A-Za-z_][A-Za-z0-9_]* \
+         (quotes, semicolons, whitespace and other punctuation are not allowed)"
+    );
+    Ok(())
+}
+
+/// Table references may be schema-qualified (`schema.table`); each part must
+/// be a plain identifier.
+fn check_qualified(ctx: &str, name: &str) -> anyhow::Result<()> {
+    let parts: Vec<&str> = name.split('.').collect();
+    anyhow::ensure!(
+        parts.len() <= 2,
+        "invalid identifier {name:?} in {ctx}: at most one schema qualifier is allowed"
+    );
+    for part in parts {
+        check_ident(ctx, part)?;
+    }
+    Ok(())
+}
+
+/// Search field paths may be dotted (`features.attr_name`); each segment
+/// must be a plain identifier.
+fn check_field_path(ctx: &str, name: &str) -> anyhow::Result<()> {
+    for part in name.split('.') {
+        check_ident(ctx, part)?;
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: Config = serde_yaml::from_str(&content)?;
+        let mut config: Config = serde_yaml::from_str(&content)?;
+        if let Some(semantic_file) = &config.semantic_file {
+            let base = std::path::Path::new(path).parent();
+            let semantic_path = match base {
+                Some(dir) if !std::path::Path::new(semantic_file).is_absolute() => {
+                    dir.join(semantic_file)
+                }
+                _ => std::path::PathBuf::from(semantic_file),
+            };
+            let doc = crate::semantic::SemanticDoc::from_file(&semantic_path)?;
+            crate::semantic::apply(&mut config, &doc);
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn from_yaml_str(yaml: &str) -> anyhow::Result<Self> {
+        let config: Config = serde_yaml::from_str(yaml)?;
         config.validate()?;
         Ok(config)
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        match self.schema_version {
+            None => tracing::warn!(
+                "config has no schema_version (legacy format); add `schema_version: 1` — see docs/config-versioning.md"
+            ),
+            Some(v) if v > 1 => anyhow::bail!(
+                "config schema_version {v} is newer than supported version 1; upgrade morphis"
+            ),
+            _ => {}
+        }
         let l = &self.limits;
         anyhow::ensure!(l.max_depth >= 1, "limits.max_depth must be at least 1");
-        anyhow::ensure!(l.max_complexity >= 1, "limits.max_complexity must be at least 1");
+        anyhow::ensure!(
+            l.max_complexity >= 1,
+            "limits.max_complexity must be at least 1"
+        );
         anyhow::ensure!(l.max_limit >= 1, "limits.max_limit must be at least 1");
         anyhow::ensure!(
             l.default_limit <= l.max_limit,
@@ -461,6 +819,118 @@ impl Config {
             l.default_limit,
             l.max_limit
         );
+        self.validate_identifiers()
+    }
+
+    /// Every config value that is interpolated into SQL (or used as a
+    /// GraphQL/ES name) must be a plain identifier. Config may come from a
+    /// lower-privileged author or from `morphis introspect` over a database
+    /// with hostile object names, so this is checked once at load.
+    fn validate_identifiers(&self) -> anyhow::Result<()> {
+        for (name, table) in &self.tables {
+            let ctx = format!("tables.{name}");
+            check_ident(&ctx, name)?;
+            check_qualified(&format!("{ctx}.table"), &table.table)?;
+            for col in &table.columns {
+                check_ident(&format!("{ctx}.columns"), &col.name)?;
+            }
+            for pk in &table.primary_key {
+                check_ident(&format!("{ctx}.primary_key"), pk)?;
+            }
+            for rel in &table.relations {
+                let rctx = format!("{ctx}.relations.{}", rel.name);
+                check_ident(&rctx, &rel.name)?;
+                check_ident(&format!("{rctx}.table"), &rel.table)?;
+                check_ident(&format!("{rctx}.local_field"), &rel.local_field)?;
+                check_ident(&format!("{rctx}.foreign_field"), &rel.foreign_field)?;
+                for f in &rel.local_fields {
+                    check_ident(&format!("{rctx}.local_fields"), f)?;
+                }
+                for f in &rel.foreign_fields {
+                    check_ident(&format!("{rctx}.foreign_fields"), f)?;
+                }
+            }
+            for rf in &table.row_filters {
+                match rf {
+                    RowFilterConfig::ColumnFilter { column, .. } => {
+                        check_ident(&format!("{ctx}.row_filters.column"), column)?;
+                    }
+                    RowFilterConfig::SubqueryFilter {
+                        columns,
+                        match_columns,
+                        from_source,
+                        user_column,
+                        ..
+                    } => {
+                        for c in columns {
+                            check_ident(&format!("{ctx}.row_filters.columns"), c)?;
+                        }
+                        for c in match_columns {
+                            check_ident(&format!("{ctx}.row_filters.match_columns"), c)?;
+                        }
+                        check_qualified(&format!("{ctx}.row_filters.from_source"), from_source)?;
+                        check_ident(&format!("{ctx}.row_filters.user_column"), user_column)?;
+                    }
+                }
+            }
+        }
+        fn check_join(ctx: &str, join: &SearchJoinConfig) -> anyhow::Result<()> {
+            check_ident(ctx, &join.name)?;
+            check_field_path(&format!("{ctx}.index_field"), &join.index_field)?;
+            check_ident(&format!("{ctx}.table"), &join.table)?;
+            check_ident(&format!("{ctx}.local_field"), &join.local_field)?;
+            check_ident(&format!("{ctx}.foreign_field"), &join.foreign_field)?;
+            for f in &join.local_fields {
+                check_ident(&format!("{ctx}.local_fields"), f)?;
+            }
+            for f in &join.foreign_fields {
+                check_ident(&format!("{ctx}.foreign_fields"), f)?;
+            }
+            for f in &join.searchable_fields {
+                check_field_path(&format!("{ctx}.searchable_fields"), f)?;
+            }
+            for nested in &join.join_fields {
+                check_join(&format!("{ctx}.join_fields.{}", nested.name), nested)?;
+            }
+            Ok(())
+        }
+        for index in &self.search_indexes {
+            let ctx = format!("search_indexes.{}", index.name);
+            check_ident(&ctx, &index.name)?;
+            check_ident(&format!("{ctx}.index"), &index.index)?;
+            check_ident(&format!("{ctx}.type"), &index.graphql_type)?;
+            for f in &index.searchable_fields {
+                check_field_path(&format!("{ctx}.searchable_fields"), f)?;
+            }
+            if let Some(v) = &index.vector_column {
+                check_ident(&format!("{ctx}.vector_column"), v)?;
+            }
+            check_ident(&format!("{ctx}.search_column"), &index.search_column)?;
+            for join in &index.join_fields {
+                check_join(&format!("{ctx}.join_fields.{}", join.name), join)?;
+            }
+        }
+        for rule in &self.approvals.auto_approve {
+            if let Some(table) = &rule.table {
+                check_ident("approvals.auto_approve.table", table)?;
+            }
+        }
+        check_ident("events.channel", &self.events.channel)?;
+        for alert in &self.events.alerts {
+            check_ident("events.alerts.table", &alert.table)?;
+            check_ident("events.alerts.column", &alert.column)?;
+        }
+        if let Some(role) = &self.rls.role {
+            check_ident("rls.role", role)?;
+        }
+        for setting in self.rls.settings.values() {
+            // Postgres custom variable class, e.g. app.tenant_id.
+            check_field_path("rls.settings", setting)?;
+            anyhow::ensure!(
+                setting.contains('.'),
+                "invalid rls setting {setting:?}: must be a qualified name like app.tenant_id"
+            );
+        }
         Ok(())
     }
 }
@@ -493,6 +963,10 @@ tables:
         assert_eq!(config.tables.len(), 1);
         assert!(config.elasticsearch.is_none());
         assert!(config.search_indexes.is_empty());
+        // Absent sections must still get their documented defaults.
+        assert!(config.security.audit_log);
+        assert!(!config.security.read_only);
+        assert_eq!(config.quality.null_rate_warn, 0.5);
     }
 
     #[test]
@@ -907,5 +1381,91 @@ limits:
         assert_eq!(l.effective_limit(Some(200)), Ok(200));
         assert_eq!(l.effective_limit(Some(1_000_000)), Ok(1000));
         assert!(l.effective_limit(Some(-1)).is_err());
+    }
+
+    #[test]
+    fn quote_ident_escapes_quotes_and_qualifiers() {
+        assert_eq!(quote_ident("materials"), "\"materials\"");
+        assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
+        assert_eq!(quote_ident("public.materials"), "\"public\".\"materials\"");
+    }
+
+    #[test]
+    fn identifier_allowlist() {
+        for ok in ["id", "_x", "mat_no", "A1"] {
+            assert!(is_valid_identifier(ok), "{ok}");
+        }
+        for bad in [
+            "", "1id", "a b", "a;b", "a\"b", "a'b", "a-b", "a.b", "a--", "é",
+        ] {
+            assert!(!is_valid_identifier(bad), "{bad}");
+        }
+    }
+
+    fn config_with_table(table_yaml: &str) -> anyhow::Result<Config> {
+        Config::from_yaml_str(&format!(
+            "database:\n  url: \"postgres://localhost/test\"\nserver: {{}}\ntables:\n{table_yaml}\n"
+        ))
+    }
+
+    #[test]
+    fn malicious_identifiers_rejected_at_load() {
+        // Table name carrying an injection payload.
+        let err = config_with_table(
+            "  items:\n    table: 'items\"; DROP TABLE users; --'\n    primary_key: [id]\n    columns: [{name: id, type: int}]",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid identifier"), "{err}");
+        // Column name with a quote.
+        assert!(config_with_table(
+            "  items:\n    table: items\n    primary_key: [id]\n    columns: [{name: 'id\"', type: int}]",
+        )
+        .is_err());
+        // Subquery row-filter source as a raw FROM fragment.
+        assert!(config_with_table(
+            "  items:\n    table: items\n    primary_key: [id]\n    columns: [{name: id, type: int}]\n    row_filters:\n      - from_header: X-User-ID\n        columns: [tenant_id]\n        match_columns: [tenant_id]\n        from_source: 'user_permissions WHERE 1=1; --'\n        user_column: user_id",
+        )
+        .is_err());
+        // Relation field with whitespace.
+        assert!(config_with_table(
+            "  items:\n    table: items\n    primary_key: [id]\n    columns: [{name: id, type: int}]\n    relations:\n      - name: kids\n        type: has_many\n        table: kids\n        local_field: 'id OR 1=1'\n        foreign_field: item_id",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn qualified_table_and_dotted_search_field_accepted() {
+        let cfg = Config::from_yaml_str(
+            r#"
+database:
+  url: "postgres://localhost/test"
+server: {}
+tables:
+  items:
+    table: public.items
+    primary_key: [id]
+    columns: [{name: id, type: int}]
+search_indexes:
+  - name: items_search
+    index: items
+    type: items
+    searchable_fields: [name, features.attr_name]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.tables["items"].table, "public.items");
+    }
+
+    #[test]
+    fn bundled_configs_still_load() {
+        for path in [
+            "config.yaml",
+            "config.demo.yaml",
+            "config.docker.yaml",
+            "templates/materials/config.yaml",
+        ] {
+            Config::from_file(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
     }
 }

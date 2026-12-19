@@ -115,7 +115,9 @@ impl JwksProvider {
 /// Prefer an exact `kid` match; fall back to the first convertible key.
 fn select_key(keys: &[Jwk], kid: Option<&str>) -> Vec<DecodingKey> {
     if let Some(kid) = kid
-        && let Some(jwk) = keys.iter().find(|k| k.common.key_id.as_deref() == Some(kid))
+        && let Some(jwk) = keys
+            .iter()
+            .find(|k| k.common.key_id.as_deref() == Some(kid))
         && let Ok(key) = DecodingKey::from_jwk(jwk)
     {
         return vec![key];
@@ -128,9 +130,7 @@ fn select_key(keys: &[Jwk], kid: Option<&str>) -> Vec<DecodingKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{
-        kid_only_jwk, spawn_jwks_server, test_jwk, JwksTestServer, TEST_KID,
-    };
+    use crate::test_support::{TEST_KID, kid_only_jwk, spawn_jwks_server, test_jwk};
 
     fn test_jwks_json() -> String {
         serde_json::json!({ "keys": [test_jwk()] }).to_string()

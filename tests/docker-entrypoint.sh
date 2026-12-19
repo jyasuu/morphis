@@ -41,6 +41,14 @@ echo "=== Cleaning up stale test data ==="
 curl -s -u elastic:morphis_es_pass -X DELETE http://es:9200/materials/_doc/ES-TEST-A > /dev/null
 curl -s -u elastic:morphis_es_pass -X DELETE http://es:9200/materials/_doc/ES-TEST-B > /dev/null
 curl -s -u elastic:morphis_es_pass -X POST http://es:9200/materials/_refresh > /dev/null
+# Clean up benchmark materials (from previous benchmark runs)
+PGPASSWORD=postgres psql -h db -U postgres -d morphis -c "
+  DELETE FROM feature_attributes WHERE feature_id IN (SELECT id FROM material_features WHERE mat_no LIKE 'BM-%');
+  DELETE FROM material_features WHERE mat_no LIKE 'BM-%';
+  DELETE FROM sizes WHERE mat_no LIKE 'BM-%';
+  DELETE FROM colorways WHERE mat_no LIKE 'BM-%';
+  DELETE FROM materials WHERE mat_no LIKE 'BM-%';
+" > /dev/null 2>&1
 # Clean up materials
 for mat in HTEST RLTEST1 RLTEST2 DTEST ES-TEST-A ES-TEST-B; do
   curl -s -X POST http://app:4000/graphql \
@@ -135,6 +143,16 @@ PGPASSWORD=postgres psql -h db -U postgres -d morphis -c "
     ('PDATA-001', 'Protected US', 'us'),
     ('PDATA-002', 'Protected EU', 'eu'),
     ('PDATA-003', 'Protected US 2', 'us');
+" > /dev/null 2>&1
+
+# Seed ES-TEST-A and ES-TEST-B in PG (needed for pgroonga search backend).
+# With ES backend these are created directly in ES by the test; with pgroonga
+# the search only queries PG, so the rows must exist here too.
+PGPASSWORD=postgres psql -h db -U postgres -d morphis -c "
+  INSERT INTO materials (mat_no, name, status, tenant_id) VALUES
+    ('ES-TEST-A', 'ES Row Filter Alpha', 'active', 'alpha'),
+    ('ES-TEST-B', 'ES Row Filter Beta', 'active', 'beta')
+  ON CONFLICT (mat_no) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, tenant_id = EXCLUDED.tenant_id;
 " > /dev/null 2>&1
 
 # Run RLS tests (data seeded above via SQL)
