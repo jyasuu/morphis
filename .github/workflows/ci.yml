@@ -45,3 +45,14 @@ jobs:
       # auth-proxy, which the tests entrypoint waits on.
       - name: Run hurl integration suite
         run: ./scripts/integration-check.sh
+      # integration-check.sh already dumps diagnostics on failure; this
+      # is a backstop for failures outside the script's trap (e.g. the
+      # script itself being killed).
+      - name: Dump compose diagnostics on failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          for svc in pgx-consume pgx-listen-rabbitmq rabbitmq app auth-proxy keycloak db es tests; do
+            echo "=== logs $svc (last 100 lines) ==="
+            docker compose logs --tail=100 --no-color "$svc" 2>&1 || true
+          done
