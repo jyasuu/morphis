@@ -13,6 +13,8 @@ RUN mkdir -p src auth-proxy/src identity-auth/src && \
 
 COPY src/ src/
 COPY identity-auth/src/ identity-auth/src/
+# sqlx::migrate!("./migrations") reads this directory at compile time.
+COPY migrations/ migrations/
 RUN touch src/main.rs identity-auth/src/lib.rs && cargo build --release -p morphis
 
 FROM alpine:3.20
