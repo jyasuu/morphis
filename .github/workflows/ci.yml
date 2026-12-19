@@ -15,6 +15,17 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+  docs:
+    # Build-only verification of the mdBook documentation site.
+    # Nothing is deployed or published from this job.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.4.43
+      - run: mdbook build
+      - run: python3 scripts/check-docs-links.py
   integration:
     runs-on: ubuntu-latest
     needs: rust
