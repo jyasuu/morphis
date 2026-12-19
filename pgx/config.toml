@@ -8,6 +8,11 @@ source = { type = "rabbitmq", amqp_url = "amqp://guest:guest@rabbitmq:5672/%2F",
 sink = { type = "elasticsearch", url = "http://elastic:morphis_es_pass@es:9200", index = "materials", id_field = "mat_no" }
 query_mode = "contract"
 on_error = "lenient"
+idempotent = true
+
+[connections.morphis.listen]
+channels = ["materials_channel"]
+channel_full_behavior = "block"
 
 [resolvers.material]
 sql = "SELECT mat_no, name, status, tenant_id FROM materials WHERE mat_no = $1"

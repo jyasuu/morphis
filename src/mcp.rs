@@ -25,6 +25,14 @@ static SCHEMA_CACHE: OnceLock<String> = OnceLock::new();
 #[derive(Clone)]
 pub struct MCPState {
     pub authenticator: Option<identity_auth::Authenticator>,
+    /// Validator for tokens issued by the built-in OAuth authorization
+    /// server (remote MCP clients). A request is authenticated when
+    /// either validator accepts its Bearer token; when either is
+    /// configured, unauthenticated requests are rejected (fail closed).
+    pub oauth_authenticator: Option<identity_auth::Authenticator>,
+    /// `WWW-Authenticate` value for 401s when OAuth is enabled, pointing
+    /// clients at the protected-resource metadata (RFC 9728).
+    pub www_authenticate: Option<String>,
 }
 
 // ── MCP Server ─────────────────────────────────────────────────
@@ -970,51 +978,62 @@ async fn mcp_auth_middleware(
     mut req: Request<axum::body::Body>,
     next: middleware::Next,
 ) -> Response {
-    let identity = match &state.authenticator {
-        Some(authenticator) => {
-            let token = req
-                .headers()
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(|s| s.to_string());
+    let authenticators: Vec<&identity_auth::Authenticator> = [
+        state.authenticator.as_ref(),
+        state.oauth_authenticator.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let identity = if !authenticators.is_empty() {
+        let token = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|s| s.trim().to_string());
 
-            match token {
-                Some(token) => match crate::auth::validate_identity(authenticator, &token).await {
-                    Ok(identity) => {
+        match token {
+            Some(token) => {
+                let mut identity = None;
+                let mut last_error = String::new();
+                for authenticator in &authenticators {
+                    match crate::auth::validate_identity(authenticator, &token).await {
+                        Ok(validated) => {
+                            identity = Some(validated);
+                            break;
+                        }
+                        Err(e) => last_error = e,
+                    }
+                }
+                match identity {
+                    Some(identity) => {
                         tracing::trace!("MCP auth succeeded");
                         identity
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "MCP JWT validation failed");
-                        return Response::builder()
-                            .status(401)
-                            .body(axum::body::Body::from("Unauthorized"))
-                            .unwrap();
+                    None => {
+                        tracing::warn!(error = %last_error, "MCP JWT validation failed");
+                        return mcp_unauthorized(&state);
                     }
-                },
-                None => {
-                    tracing::warn!("MCP request without Bearer token (rejected)");
-                    return Response::builder()
-                        .status(401)
-                        .body(axum::body::Body::from("Unauthorized"))
-                        .unwrap();
                 }
             }
+            None => {
+                tracing::warn!("MCP request without Bearer token (rejected)");
+                return mcp_unauthorized(&state);
+            }
         }
-        None => {
-            let headers = req
-                .headers()
-                .iter()
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|v| (name.as_str().to_lowercase(), v.to_string()))
-                })
-                .collect();
-            Identity::from_raw(headers)
-        }
+    } else {
+        let headers = req
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|v| (name.as_str().to_lowercase(), v.to_string()))
+            })
+            .collect();
+        Identity::from_raw(headers)
     };
 
     // Ensure MCP requests have proper Accept header
@@ -1028,6 +1047,19 @@ async fn mcp_auth_middleware(
     // HTTP request parts to tools, so the tool reads it back from `ctx.extensions`.
     req.extensions_mut().insert(identity);
     next.run(req).await
+}
+
+/// 401 for `/mcp`. When OAuth is enabled it carries the RFC 9728
+/// `WWW-Authenticate` challenge so remote MCP clients can discover the
+/// authorization server and start the OAuth flow.
+fn mcp_unauthorized(state: &MCPState) -> Response {
+    let mut builder = Response::builder().status(401);
+    if let Some(value) = &state.www_authenticate {
+        builder = builder.header(header::WWW_AUTHENTICATE, value);
+    }
+    builder
+        .body(axum::body::Body::from("Unauthorized"))
+        .unwrap()
 }
 
 // ── Axum Router Builder ────────────────────────────────────────
@@ -1056,7 +1088,34 @@ pub fn build_mcp_router(
         )
     });
 
-    let mcp_state = MCPState { authenticator };
+    // OAuth-issued tokens are accepted alongside mcp.auth tokens. A
+    // misconfigured OAuth block must not silently fall back to
+    // unauthenticated MCP: refuse to mount the router (the binary also
+    // fails startup earlier, when building the OAuth routes).
+    let oauth_authenticator = match crate::oauth::authenticator(&config) {
+        Ok(authenticator) => authenticator,
+        Err(e) => {
+            tracing::error!(error = %e, "OAuth misconfigured; MCP router not mounted");
+            return None;
+        }
+    };
+    let mcp_state = MCPState {
+        authenticator,
+        oauth_authenticator,
+        www_authenticate: crate::oauth::www_authenticate(&config),
+    };
+
+    // rmcp's DNS-rebinding guard: remote MCP clients arrive with the
+    // public Host, so allow it when OAuth (remote access) is enabled.
+    let mut allowed_hosts = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "0.0.0.0".to_string(),
+        "auth-proxy".to_string(),
+    ];
+    if let Some(host) = crate::oauth::allowed_host(&config) {
+        allowed_hosts.push(host);
+    }
 
     let service = StreamableHttpService::new(
         {
@@ -1075,7 +1134,7 @@ pub fn build_mcp_router(
         StreamableHttpServerConfig::default()
             .with_stateful_mode(true)
             .with_sse_keep_alive(Some(Duration::from_secs(15)))
-            .with_allowed_hosts(["localhost", "127.0.0.1", "0.0.0.0", "auth-proxy"]),
+            .with_allowed_hosts(allowed_hosts),
     );
 
     let router =
@@ -1195,6 +1254,31 @@ mod tests {
             idx.backend = backend;
             assert!(search_tool_available(&idx, false), "{backend:?}");
         }
+    }
+
+    #[test]
+    fn unauthorized_carries_www_authenticate_when_oauth_enabled() {
+        let state = MCPState {
+            authenticator: None,
+            oauth_authenticator: None,
+            www_authenticate: Some(
+                "Bearer resource_metadata=\"https://morphis.example.com/.well-known/oauth-protected-resource\", scope=\"mcp\""
+                    .to_string(),
+            ),
+        };
+        let response = mcp_unauthorized(&state);
+        assert_eq!(response.status(), 401);
+        assert_eq!(
+            response.headers()[header::WWW_AUTHENTICATE],
+            "Bearer resource_metadata=\"https://morphis.example.com/.well-known/oauth-protected-resource\", scope=\"mcp\""
+        );
+
+        let state = MCPState {
+            www_authenticate: None,
+            ..state
+        };
+        let response = mcp_unauthorized(&state);
+        assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
     }
 
     #[test]

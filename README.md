@@ -6,6 +6,24 @@ your data — row-level security, column masking, read-only mode, cost and
 timeout guardrails — without you hand-writing an API layer. The same config
 also serves a full GraphQL CRUD API and an auto-generated admin UI.
 
+**Contents:** [Quick start](#quick-start-5-minutes) ·
+[Features](#features) · [Architecture](#architecture) ·
+[How Morphis compares](#how-morphis-compares) ·
+[Configuration](#configuration) · [GraphQL API](#graphql-api) ·
+[MCP server](#mcp-server-streamable-http) ·
+[Row-level security](#row-level-security) · [Testing](#testing) ·
+[Frontend admin UI](#frontend-admin-ui) ·
+[Documentation](#documentation) ·
+[Project status & limitations](#project-status--limitations)
+
+A navigable documentation site (mdBook) lives in `docs/` — see
+[Documentation](#documentation). Topic guides:
+[approvals](docs/approvals.md), [CDC](docs/cdc.md),
+[search backends](docs/search-backends.md),
+[RLS & search consistency](docs/rls-and-search-consistency.md),
+[semantic layer](docs/semantic-layer.md),
+[config versioning](docs/config-versioning.md), [demo](docs/demo.md).
+
 ## Quick start (5 minutes)
 
 No prebuilt binary or published Docker image is available yet — build from
@@ -40,7 +58,9 @@ Server endpoints: `POST /mcp` (MCP, Streamable HTTP, when `mcp.enabled`),
 config, also `GET /events` (CDC over SSE, `events.enabled`),
 `GET /approvals` (write-approval diff UI) and `GET /api/change-requests`
 plus `POST /api/change-requests/{id}/approve|reject`
-(`approvals.enabled`).
+(`approvals.enabled`), and `/api/webhooks/subscriptions` +
+`/api/webhooks/deliveries` for signed data-change webhooks
+(`webhooks.enabled`; see `docs/webhooks.md`).
 
 ### MCP tools
 
@@ -89,15 +109,73 @@ PostgreSQL and need no Elasticsearch (see `docs/search-backends.md`).
 
 ## Features
 
-- **Config-driven schema** — YAML-defined tables, columns, types, relations, prompts; no code generation
-- **MCP-native** — typed per-table tools + semantic metadata (prompts, examples, common queries) for LLMs
-- **Row-level security** — column and subquery filters on queries, mutations, relations, and search
-- **CRUD permissions & read-only mode** — disabled operations are omitted from the schema
-- **Composite primary keys**, auto-increment PKs, nested relation traversal (DataLoader-batched)
-- **Comparison operators** — `where: { price: { gte: 10 }, name: { contains: "wool" } }`
-- **Guardrails** — depth/complexity/cost/timeout limits and bounded list sizes
-- **Search backends per index** — Elasticsearch (optional), PGroonga, pgvector, or hybrid RRF, same GraphQL/MCP interface
-- **Built on Axum, async-graphql (dynamic), SQLx, rmcp** — one server binary (build from source; see Quick start)
+| Area | What you get |
+|------|--------------|
+| Config-driven schema | YAML-defined tables, columns, types, relations, prompts; no code generation (`morphis introspect` drafts the config from an existing database) |
+| MCP-native | Typed per-table tools (`get_`/`list_`/`search_`) + semantic metadata (prompts, examples, common queries) served via `discover_tables` |
+| GraphQL CRUD | Nested relations (DataLoader-batched), composite & auto-increment PKs, comparison operators (`where: { price: { gte: 10 } }`) |
+| Row-level security | Column and subquery filters on queries, mutations, relations, and search; optional native PostgreSQL RLS mode; fail-closed on missing identity |
+| Column masking | `mask: hide` removes a column from every surface; `mask: mask` exposes only `"***"`; protected columns are not filterable/searchable |
+| Read-only & CRUD switches | Disabled operations are omitted from the schema, not just rejected |
+| Agent write approvals | `propose_change` dry-run diff → human approve/reject (four-eyes, optimistic locking) |
+| Guardrails | Depth/complexity/estimated-cost/timeout limits and bounded list sizes |
+| Audit log | One structured event per operation (log + `morphis.audit_log`); never credentials or query variables |
+| Search backends per index | Elasticsearch (optional), PGroonga, pgvector, or hybrid RRF — same GraphQL/MCP interface |
+| Change events | CDC over SSE (`GET /events`), filtered per subscriber identity |
+| Admin UI | Next.js frontend generated from the GraphQL schema at runtime |
+| Runtime | One Rust binary (Axum, async-graphql dynamic, SQLx, rmcp); build from source — see Quick start |
+
+## Architecture
+
+One binary, one config, one guarded execution path. MCP tools execute
+in-process with the caller's identity threaded explicitly, so row filters
+and RBAC apply to agent calls exactly as to HTTP calls.
+
+```text
+MCP client ──┐
+GraphQL ─────┤   ┌──────────────────────────────────────────────┐
+Admin UI ────┼──▶│ morphis (one binary, port 4000)              │
+SSE client ──┘   │  auth (JWT) → identity                       │
+                 │  MCP tools ─┐                                │
+                 │  GraphQL ───┴▶ guarded execution             │
+                 │    row filters · masking · limits · audit   │
+                 │  approvals · CDC events · data quality       │
+                 └───────┬──────────────────┬───────────────────┘
+                         │                  │ (optional)
+                    PostgreSQL        Elasticsearch
+                    (+ PGroonga /     (search backend
+                     pgvector)         per index)
+```
+
+Optional companions are separate processes: the Pingora auth proxy
+(`auth-proxy/`), the Next.js admin UI (`frontend/`), and Elasticsearch
+(only for `elasticsearch`-backend search indexes). Detailed diagrams:
+[runtime architecture](docs/morphis-architecture.html),
+[data flow](docs/morphis-dataflow.html),
+[request sequence](docs/morphis-sequence.html) (standalone HTML in
+`docs/`); see also [docs/architecture.md](docs/architecture.md).
+
+## How Morphis compares
+
+Morphis is aimed at one job — safe, typed, audited agent access to
+PostgreSQL — and overlaps partially with more mature tools. Brief,
+honest summary (details and caveats in
+[docs/comparison.md](docs/comparison.md)):
+
+| | Morphis | Hasura | PostGraphile | DBHub | Postgres MCP Pro |
+|---|---|---|---|---|---|
+| Primary surface | MCP + GraphQL + admin UI from one config | GraphQL platform | GraphQL from PG schema | MCP (generic SQL tools) | MCP (DBA/performance tools) |
+| Databases | PostgreSQL only | PostgreSQL and more | PostgreSQL only | Several engines | PostgreSQL only |
+| Agent semantics | Prompts/examples/common queries in config | — | — | Schema search | Schema browsing |
+| Access control | Row filters / native RLS, masking, read-only, approvals, audit | Role permissions | PG RLS + grants | Per-tool read-only (opt-in) | Restricted read-only mode |
+| Maturity | 1.0.0 in-repo, **unpublished** | Mature, cloud + self-hosted | Mature | Published, active | Published |
+
+If you need a production GraphQL platform today, Hasura or PostGraphile
+are safer defaults; for ad-hoc multi-database querying, DBHub is lighter;
+for index tuning and health checks, Postgres MCP Pro is the specialist
+(and complementary). Morphis is for when the agent-facing controls —
+semantic metadata, per-tenant row filters, masking, write approvals,
+audit — are the point, and you are willing to build from source.
 
 ## Configuration
 
@@ -424,8 +502,8 @@ mcp:
 When auth is enabled, the JWT sub/claims are mapped to HTTP headers that feed into row-level security filters.
 
 The same applies to the top-level `auth:` block, which guards the whole
-HTTP surface — `/graphql`, `/mcp`, `/events`, `/approvals` and
-`/api/change-requests` (only `/health` and the static `/playground` page
+HTTP surface — `/graphql`, `/mcp`, `/events`, `/approvals`,
+`/api/change-requests` and `/api/webhooks/*` (only `/health` and the static `/playground` page
 are exempt). Requests without a valid Bearer token are rejected with
 401, and identity headers (`X-User-ID`, `X-Tenant-ID`, every configured
 row-filter / identity-mapping header) sent by the client are stripped and
@@ -439,6 +517,18 @@ mode is only safe behind the auth proxy / SSO (which validates the JWT
 and injects the headers) with morphis not directly reachable; exposed
 directly, anyone can forge `X-Tenant-ID` / `X-User-ID` and bypass row
 filters.
+
+### Remote MCP clients with OAuth (Claude.ai / ChatGPT)
+
+Web MCP clients authenticate with OAuth 2.1 instead of a static token.
+Enable the built-in authorization server (`oauth.enabled: true`, off by
+default) and point the client at `https://your-host/mcp`: it discovers
+the authorization server from the RFC 9728 protected-resource
+metadata, registers dynamically (RFC 7591), and sends the user through
+`/authorize` (login + PKCE S256) to get an access token scoped to
+`/mcp` that carries the configured identity claims into the same row
+filters / RLS as any other login. Configuration, client setup steps,
+and limitations: [docs/oauth-remote-mcp.md](docs/oauth-remote-mcp.md).
 
 ### Using with opencode
 
@@ -642,8 +732,31 @@ Controls frontend behavior per entity/field:
 
 Translation files in `public/locales/` are fetched at runtime — no rebuild needed. Entity and field names use dotted paths for lookup (falls back to raw name).
 
-## Limitations
+## Documentation
 
+The documentation site is an [mdBook](https://rust-lang.github.io/mdBook/)
+built from the Markdown in `docs/` (`book.toml` at the repo root,
+`docs/SUMMARY.md` for navigation). It is **not deployed anywhere yet** —
+CI only verifies that it builds. Build or preview it locally:
+
+```bash
+cargo install mdbook        # or download a release binary
+mdbook build                # -> book/ (static HTML)
+mdbook serve                # local preview with live reload
+python3 scripts/check-docs-links.py   # verify relative links resolve
+```
+
+This README remains the full reference; the site collects the same
+material in navigable chapters.
+
+## Project status & limitations
+
+- **Not published yet.** Version 1.0.0 exists in this repository, but
+  there is no crates.io release, no prebuilt binary, and no published
+  Docker image. Build from source (see Quick start). A Docker publish
+  workflow (`.github/workflows/docker-publish.yml`) exists but has not
+  been run for a release.
+- PostgreSQL only; no GraphQL subscriptions or federation.
 - Relation loading is DataLoader-batched (one query per relation level, not
   per row), but there is no per-relation row cap: a list query that nests a
   large `has_many` loads every child row. Bound the parent list with
@@ -651,5 +764,3 @@ Translation files in `public/locales/` are fetched at runtime — no rebuild nee
 - Search `total` is reported as `null` when PostgreSQL re-validation hides
   stale Elasticsearch hits, so clients must handle an unknown total (see
   `docs/rls-and-search-consistency.md`).
-- No prebuilt binary or published Docker image yet; build from source
-  (see Quick start).

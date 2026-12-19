@@ -1,5 +1,6 @@
 use morphis::{
-    approvals, auth, config, db, events, introspect, mcp, migrate, quality, schema, semantic,
+    approvals, auth, config, db, events, introspect, mcp, migrate, oauth, quality, schema,
+    semantic, webhooks,
 };
 
 use std::sync::Arc;
@@ -244,10 +245,15 @@ async fn main() -> anyhow::Result<()> {
             .collect();
         CorsLayer::new()
             .allow_origin(origins)
-            .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+            .allow_methods([
+                axum::http::Method::GET,
+                axum::http::Method::POST,
+                axum::http::Method::DELETE,
+            ])
             .allow_headers([
                 axum::http::header::AUTHORIZATION,
                 axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderName::from_static("x-morphis-request"),
             ])
     };
     if !auth_config.enabled {
@@ -268,26 +274,67 @@ async fn main() -> anyhow::Result<()> {
         app = app.merge(mcp_router);
     }
 
-    // CDC events over SSE (LISTEN/NOTIFY -> GET /events)
-    if config.events.enabled {
+    // OAuth authorization server for remote MCP clients (Claude.ai /
+    // ChatGPT). Disabled by default; when enabled but misconfigured,
+    // refuse to start rather than serve without the promised auth.
+    let oauth_enabled = config.oauth.as_ref().is_some_and(|o| o.enabled);
+    if let Some(oauth_router) = oauth::build_oauth_router(&config)? {
+        app = app.merge(oauth_router);
+    }
+
+    // CDC events (LISTEN/NOTIFY) feed both SSE subscribers and webhook
+    // deliveries; spawn the listener once when either is enabled.
+    if config.events.enabled || config.webhooks.enabled {
         let rx = events::spawn_listener(
             config.database.url.clone(),
             config.events.channel.clone(),
             config.events.alerts.clone(),
         );
-        let events_router = Router::new()
-            .route("/events", get(events_handler))
-            .layer(Extension(config.clone()))
-            .layer(Extension(std::sync::Arc::new(tokio::sync::Mutex::new(rx))));
-        app = app.merge(events_router);
-        tracing::info!("CDC events enabled at /events (SSE)");
+        if config.webhooks.enabled {
+            // Fail closed at startup: missing migration or a static
+            // subscription whose secret env var is unset stops the server
+            // instead of silently dropping deliveries.
+            webhooks::ensure_tables(&pool).await?;
+            let static_subs = webhooks::static_subscriptions(&config)?;
+            webhooks::spawn_worker(pool.clone(), config.clone(), static_subs, rx.resubscribe());
+            let webhooks_router = Router::new()
+                .route(
+                    "/api/webhooks/subscriptions",
+                    get(list_webhook_subscriptions).post(create_webhook_subscription),
+                )
+                .route(
+                    "/api/webhooks/subscriptions/{id}",
+                    axum::routing::delete(delete_webhook_subscription),
+                )
+                .route("/api/webhooks/deliveries", get(list_webhook_deliveries))
+                .route("/api/webhooks/deliveries/{id}", get(get_webhook_delivery))
+                .route(
+                    "/api/webhooks/deliveries/{id}/redeliver",
+                    axum::routing::post(redeliver_webhook_delivery),
+                )
+                .layer(Extension(config.clone()))
+                .layer(Extension(pool.clone()));
+            app = app.merge(webhooks_router);
+            tracing::info!("data-change webhooks enabled at /api/webhooks");
+        }
+        if config.events.enabled {
+            let events_router = Router::new()
+                .route("/events", get(events_handler))
+                .layer(Extension(config.clone()))
+                .layer(Extension(std::sync::Arc::new(tokio::sync::Mutex::new(rx))));
+            app = app.merge(events_router);
+            tracing::info!("CDC events enabled at /events (SSE)");
+        }
     }
 
     quality::spawn_schedule(pool.clone(), config.clone());
 
-    if config.approvals.enabled {
-        let approvals_router = Router::new()
-            .route("/approvals", get(approvals_page))
+    // The approvals API is mounted unconditionally so clients (the admin
+    // UI) can tell "approvals disabled" apart from a missing route: the
+    // handlers fail closed with a structured `approvals_disabled` error
+    // when the feature is off. The HTML page stays opt-in.
+    {
+        let mut approvals_router = Router::new()
             .route("/api/change-requests", get(list_change_requests))
             .route(
                 "/api/change-requests/{id}/approve",
@@ -296,11 +343,15 @@ async fn main() -> anyhow::Result<()> {
             .route(
                 "/api/change-requests/{id}/reject",
                 axum::routing::post(reject_change_request),
-            )
+            );
+        if config.approvals.enabled {
+            approvals_router = approvals_router.route("/approvals", get(approvals_page));
+            tracing::info!("write approvals enabled at /approvals");
+        }
+        let approvals_router = approvals_router
             .layer(Extension(config.clone()))
             .layer(Extension(pool.clone()));
         app = app.merge(approvals_router);
-        tracing::info!("write approvals enabled at /approvals");
     }
 
     // App-level auth layers over the WHOLE router — GraphQL, MCP, events
@@ -323,11 +374,14 @@ async fn main() -> anyhow::Result<()> {
                 .map(|_| config.circuit_breakers.jwks.clone()),
         );
         let strip_headers = Arc::new(identity_header_names(&config, &auth_config));
-        app = app.layer(middleware::from_fn(move |req, next: middleware::Next| {
-            let authenticator = authenticator.clone();
-            let strip_headers = strip_headers.clone();
-            async move { auth_middleware(req, next, authenticator, strip_headers).await }
-        }));
+        app =
+            app.layer(middleware::from_fn(move |req, next: middleware::Next| {
+                let authenticator = authenticator.clone();
+                let strip_headers = strip_headers.clone();
+                async move {
+                    auth_middleware(req, next, authenticator, strip_headers, oauth_enabled).await
+                }
+            }));
     }
 
     let addr = format!("{}:{}", config.server.host, config.server.port);
@@ -432,21 +486,113 @@ fn identity_from_headers(headers: &axum::http::HeaderMap) -> schema::Identity {
     )
 }
 
+const CHANGE_REQUEST_STATUSES: [&str; 6] = [
+    "pending", "approved", "applied", "rejected", "expired", "failed",
+];
+
+/// Parse `?status=&limit=` for the change-request list. Unknown statuses
+/// are a client error rather than a silently empty list.
+fn parse_list_query(
+    query: Option<&str>,
+) -> Result<(Option<String>, i64), (axum::http::StatusCode, &'static str, String)> {
+    let mut status = None;
+    let mut limit = 100i64;
+    for pair in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "status" if !value.is_empty() => {
+                if !CHANGE_REQUEST_STATUSES.contains(&value) {
+                    return Err((
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("unknown status '{value}'"),
+                    ));
+                }
+                status = Some(value.to_string());
+            }
+            "limit" => {
+                limit = value.parse::<i64>().map_err(|_| {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("invalid limit '{value}'"),
+                    )
+                })?;
+            }
+            _ => {}
+        }
+    }
+    Ok((status, limit.clamp(1, 200)))
+}
+
+/// Map an approvals error to a semantic HTTP status + stable machine code
+/// so the admin UI can distinguish disabled / unauthenticated / forbidden /
+/// not-found / conflict without string-matching prose. The human-readable
+/// `error` message is preserved for existing clients.
+fn approvals_error(message: &str) -> (axum::http::StatusCode, &'static str) {
+    use axum::http::StatusCode;
+    if message.contains("approvals are not enabled") {
+        (StatusCode::NOT_FOUND, "approvals_disabled")
+    } else if message.contains("authenticated identity is required") {
+        (StatusCode::UNAUTHORIZED, "unauthenticated")
+    } else if message.contains("change request not found") {
+        (StatusCode::NOT_FOUND, "not_found")
+    } else if message.contains("not pending")
+        || message.contains("already decided")
+        || message.contains("has expired")
+        || message.contains("conflict:")
+        || message.contains("affected no rows")
+    {
+        (StatusCode::CONFLICT, "conflict")
+    } else if message.contains("approver role")
+        || message.contains("four-eyes")
+        || message.contains("not visible to approver")
+        || message.contains("outside the approver")
+        || message.contains("read-only")
+    {
+        (StatusCode::FORBIDDEN, "forbidden")
+    } else {
+        (StatusCode::BAD_REQUEST, "bad_request")
+    }
+}
+
+fn approvals_error_response(
+    e: &anyhow::Error,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let message = e.to_string();
+    let (status, code) = approvals_error(&message);
+    (
+        status,
+        axum::Json(serde_json::json!({"error": message, "code": code})),
+    )
+}
+
 async fn list_change_requests(
     Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
     Extension(config): Extension<Arc<config::Config>>,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let (status, limit) = match parse_list_query(uri.query()) {
+        Ok(parsed) => parsed,
+        Err((status, code, message)) => {
+            return (
+                status,
+                axum::Json(serde_json::json!({"error": message, "code": code})),
+            );
+        }
+    };
     let identity = identity_from_headers(&headers);
-    match approvals::list_visible(&pool, &config, &identity, None, 100).await {
+    match approvals::list_visible(&pool, &config, &identity, status.as_deref(), limit).await {
         Ok(requests) => (
             axum::http::StatusCode::OK,
             axum::Json(serde_json::json!(requests)),
         ),
-        Err(e) => (
-            axum::http::StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(e) => approvals_error_response(&e),
     }
 }
 
@@ -488,9 +634,10 @@ async fn approve_change_request(
     if !csrf_ok(&headers) {
         return (
             axum::http::StatusCode::FORBIDDEN,
-            axum::Json(
-                serde_json::json!({"error": "missing x-morphis-request header or bad Origin"}),
-            ),
+            axum::Json(serde_json::json!({
+                "error": "missing x-morphis-request header or bad Origin",
+                "code": "csrf",
+            })),
         );
     }
     let identity = identity_from_headers(&headers);
@@ -499,10 +646,7 @@ async fn approve_change_request(
             axum::http::StatusCode::OK,
             axum::Json(serde_json::json!(request)),
         ),
-        Err(e) => (
-            axum::http::StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
-        ),
+        Err(e) => approvals_error_response(&e),
     }
 }
 
@@ -515,9 +659,10 @@ async fn reject_change_request(
     if !csrf_ok(&headers) {
         return (
             axum::http::StatusCode::FORBIDDEN,
-            axum::Json(
-                serde_json::json!({"error": "missing x-morphis-request header or bad Origin"}),
-            ),
+            axum::Json(serde_json::json!({
+                "error": "missing x-morphis-request header or bad Origin",
+                "code": "csrf",
+            })),
         );
     }
     let identity = identity_from_headers(&headers);
@@ -526,10 +671,146 @@ async fn reject_change_request(
             axum::http::StatusCode::OK,
             axum::Json(serde_json::json!(request)),
         ),
-        Err(e) => (
+        Err(e) => approvals_error_response(&e),
+    }
+}
+
+fn webhook_error(e: webhooks::ApiError) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    (
+        axum::http::StatusCode::from_u16(e.status)
+            .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(serde_json::json!({"error": e.message})),
+    )
+}
+
+async fn create_webhook_subscription(
+    Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
+    Extension(config): Extension<Arc<config::Config>>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<webhooks::CreateSubscriptionRequest>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    if !csrf_ok(&headers) {
+        return (
             axum::http::StatusCode::FORBIDDEN,
-            axum::Json(serde_json::json!({"error": e.to_string()})),
+            axum::Json(
+                serde_json::json!({"error": "missing x-morphis-request header or bad Origin"}),
+            ),
+        );
+    }
+    let identity = identity_from_headers(&headers);
+    match webhooks::create_subscription(&pool, &config, &identity, &req).await {
+        Ok((sub, generated_secret)) => {
+            let mut body = serde_json::json!({"subscription": webhooks::subscription_view(&sub)});
+            if let Some(secret) = generated_secret {
+                // Returned exactly once; never stored in a readable form
+                // anywhere else and never shown by list/get.
+                body["secret"] = serde_json::json!(secret);
+                body["secret_note"] =
+                    serde_json::json!("store this signing secret now; it is not shown again");
+            }
+            (axum::http::StatusCode::CREATED, axum::Json(body))
+        }
+        Err(e) => webhook_error(e),
+    }
+}
+
+async fn list_webhook_subscriptions(
+    Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
+    Extension(config): Extension<Arc<config::Config>>,
+    headers: axum::http::HeaderMap,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let identity = identity_from_headers(&headers);
+    match webhooks::list_subscriptions(&pool, &config, &identity).await {
+        Ok(subs) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!(subs)),
         ),
+        Err(e) => webhook_error(e),
+    }
+}
+
+async fn delete_webhook_subscription(
+    Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    if !csrf_ok(&headers) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(
+                serde_json::json!({"error": "missing x-morphis-request header or bad Origin"}),
+            ),
+        );
+    }
+    let identity = identity_from_headers(&headers);
+    match webhooks::delete_subscription(&pool, &identity, &id).await {
+        Ok(()) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({"deleted": id})),
+        ),
+        Err(e) => webhook_error(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DeliveryQuery {
+    subscription_id: Option<String>,
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_webhook_deliveries(
+    Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<DeliveryQuery>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let identity = identity_from_headers(&headers);
+    match webhooks::list_deliveries(
+        &pool,
+        &identity,
+        query.subscription_id.as_deref(),
+        query.status.as_deref(),
+        query.limit.unwrap_or(50),
+    )
+    .await
+    {
+        Ok(deliveries) => (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!(deliveries)),
+        ),
+        Err(e) => webhook_error(e),
+    }
+}
+
+async fn get_webhook_delivery(
+    Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let identity = identity_from_headers(&headers);
+    match webhooks::get_delivery(&pool, &identity, &id).await {
+        Ok(delivery) => (axum::http::StatusCode::OK, axum::Json(delivery)),
+        Err(e) => webhook_error(e),
+    }
+}
+
+async fn redeliver_webhook_delivery(
+    Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    if !csrf_ok(&headers) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(
+                serde_json::json!({"error": "missing x-morphis-request header or bad Origin"}),
+            ),
+        );
+    }
+    let identity = identity_from_headers(&headers);
+    match webhooks::redeliver(&pool, &identity, &id).await {
+        Ok(delivery) => (axum::http::StatusCode::OK, axum::Json(delivery)),
+        Err(e) => webhook_error(e),
     }
 }
 
@@ -600,8 +881,19 @@ async fn health() -> &'static str {
 /// the static playground page (it holds no data; its GraphQL calls still
 /// need a token). Everything else — /graphql, /mcp, /events, /approvals,
 /// /api/change-requests — requires a valid Bearer token.
-fn is_auth_exempt(path: &str) -> bool {
-    matches!(path, "/health" | "/playground")
+///
+/// When OAuth is enabled, its endpoints are exempt here (discovery,
+/// registration, authorize and token are how a client *gets* a token;
+/// they enforce their own checks), and so is `/mcp`: the MCP middleware
+/// then enforces authentication itself, accepting OAuth-issued tokens
+/// (audience-scoped to `/mcp`) alongside `mcp.auth` tokens, and answers
+/// 401 with the RFC 9728 `WWW-Authenticate` challenge. OAuth tokens
+/// therefore never authenticate `/graphql` or the approvals API.
+fn is_auth_exempt(path: &str, oauth_enabled: bool) -> bool {
+    if matches!(path, "/health" | "/playground") {
+        return true;
+    }
+    oauth_enabled && (oauth::is_oauth_path(path) || path == "/mcp")
 }
 
 /// Header names that carry identity into row filters / approvals. When app
@@ -612,7 +904,12 @@ fn identity_header_names(
     config: &config::Config,
     auth_config: &AuthConfig,
 ) -> Vec<axum::http::HeaderName> {
-    let mut names: Vec<String> = vec!["x-user-id".into(), "x-tenant-id".into(), "sub".into()];
+    let mut names: Vec<String> = vec![
+        "x-user-id".into(),
+        "x-tenant-id".into(),
+        "x-role".into(),
+        "sub".into(),
+    ];
     names.extend(
         auth_config
             .identity_mappings
@@ -648,8 +945,9 @@ async fn auth_middleware(
     next: middleware::Next,
     authenticator: identity_auth::Authenticator,
     strip_headers: Arc<Vec<axum::http::HeaderName>>,
+    oauth_enabled: bool,
 ) -> Response {
-    if is_auth_exempt(req.uri().path()) {
+    if is_auth_exempt(req.uri().path(), oauth_enabled) {
         return next.run(req).await;
     }
 
@@ -710,8 +1008,8 @@ mod tests {
 
     #[test]
     fn auth_exempts_only_health_and_playground() {
-        assert!(is_auth_exempt("/health"));
-        assert!(is_auth_exempt("/playground"));
+        assert!(is_auth_exempt("/health", false));
+        assert!(is_auth_exempt("/playground", false));
         for path in [
             "/graphql",
             "/mcp",
@@ -719,8 +1017,108 @@ mod tests {
             "/approvals",
             "/api/change-requests",
             "/api/change-requests/x/approve",
+            // OAuth paths are not exempt while OAuth is disabled.
+            "/authorize",
+            "/token",
+            "/oauth/register",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-authorization-server",
+            "/api/webhooks/subscriptions",
+            "/api/webhooks/deliveries",
         ] {
-            assert!(!is_auth_exempt(path), "{path}");
+            assert!(!is_auth_exempt(path, false), "{path}");
+        }
+    }
+
+    #[test]
+    fn auth_exempts_oauth_paths_and_mcp_only_when_oauth_enabled() {
+        for path in [
+            "/mcp",
+            "/authorize",
+            "/token",
+            "/oauth/register",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/openid-configuration",
+        ] {
+            assert!(is_auth_exempt(path, true), "{path}");
+        }
+        // OAuth tokens stay scoped to /mcp: the rest of the surface
+        // still requires the app-level token.
+        for path in ["/graphql", "/events", "/approvals", "/api/change-requests"] {
+            assert!(!is_auth_exempt(path, true), "{path}");
+        }
+    }
+
+    #[test]
+    fn approvals_list_query_parsing() {
+        assert_eq!(parse_list_query(None).unwrap(), (None, 100));
+        assert_eq!(
+            parse_list_query(Some("status=pending&limit=50")).unwrap(),
+            (Some("pending".to_string()), 50)
+        );
+        assert_eq!(parse_list_query(Some("limit=9999")).unwrap().1, 200);
+        assert_eq!(parse_list_query(Some("status=")).unwrap().0, None);
+        let (status, code, _) = parse_list_query(Some("status=bogus")).unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(code, "bad_request");
+        assert!(parse_list_query(Some("limit=abc")).is_err());
+    }
+
+    #[test]
+    fn approvals_errors_map_to_semantic_status_and_code() {
+        use axum::http::StatusCode;
+        let cases = [
+            (
+                "approvals are not enabled",
+                StatusCode::NOT_FOUND,
+                "approvals_disabled",
+            ),
+            (
+                "an authenticated identity is required for approvals",
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+            ),
+            (
+                "change request not found",
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            ("not pending: applied", StatusCode::CONFLICT, "conflict"),
+            (
+                "change request already decided",
+                StatusCode::CONFLICT,
+                "conflict",
+            ),
+            (
+                "change request has expired",
+                StatusCode::CONFLICT,
+                "conflict",
+            ),
+            (
+                "conflict: row changed since proposal",
+                StatusCode::CONFLICT,
+                "conflict",
+            ),
+            (
+                "identity lacks an approver role",
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                "four-eyes: proposer cannot approve their own change",
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                "target row not visible to approver (row filters)",
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+        ];
+        for (message, status, code) in cases {
+            assert_eq!(approvals_error(message), (status, code), "{message}");
         }
     }
 
@@ -763,6 +1161,21 @@ mod tests {
             .collect();
         // Well-known identity headers, the configured mapping, and every
         // row-filter header used by config.yaml (X-Tenant-ID / X-User-ID).
+        // x-role is always stripped (approver_roles reads it), even when
+        // no identity mapping produces it.
+        let bare = AuthConfig {
+            enabled: true,
+            jwks_url: None,
+            issuer: None,
+            audience: None,
+            jwt_secret: None,
+            identity_mappings: vec![],
+        };
+        assert!(
+            identity_header_names(&config, &bare)
+                .iter()
+                .any(|n| n.as_str() == "x-role")
+        );
         for expected in ["x-user-id", "x-tenant-id", "x-role"] {
             assert!(
                 names.iter().any(|n| n == expected),

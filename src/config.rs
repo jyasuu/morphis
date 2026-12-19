@@ -43,7 +43,118 @@ pub struct Config {
     #[serde(default)]
     pub approvals: ApprovalsConfig,
     #[serde(default)]
+    pub webhooks: WebhooksConfig,
+    #[serde(default)]
     pub rls: RlsConfig,
+    /// Built-in OAuth 2.1 authorization server for remote MCP clients
+    /// (Claude.ai / ChatGPT). Off unless `oauth.enabled: true`.
+    /// See docs/oauth-remote-mcp.md.
+    #[serde(default)]
+    pub oauth: Option<OAuthConfig>,
+}
+
+/// Data-change webhooks: CDC events (same LISTEN/NOTIFY source as
+/// `events:`) delivered as signed HTTP POSTs to subscriptions created via
+/// `POST /api/webhooks/subscriptions` or declared statically below.
+/// Fail-closed defaults: HTTPS only, private/loopback/link-local target
+/// addresses blocked (SSRF), redirects never followed. See
+/// docs/webhooks.md.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhooksConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allow plain-HTTP receiver URLs. Default false (HTTPS only); enable
+    /// only for local development receivers.
+    #[serde(default)]
+    pub allow_http: bool,
+    /// Allow receiver hosts resolving to private/loopback/link-local
+    /// addresses. Default false; enable only for local development.
+    #[serde(default)]
+    pub allow_private_ips: bool,
+    /// Optional receiver-host allowlist. Empty = any public host. Entries
+    /// are exact hostnames or `*.example.com` suffix wildcards.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Per-attempt HTTP timeout.
+    #[serde(default = "default_webhook_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Total delivery attempts before a delivery is dead-lettered.
+    #[serde(default = "default_webhook_max_attempts")]
+    pub max_attempts: u32,
+    /// First retry delay; doubles per attempt up to `max_backoff_ms`.
+    #[serde(default = "default_webhook_initial_backoff_ms")]
+    pub initial_backoff_ms: u64,
+    #[serde(default = "default_webhook_max_backoff_ms")]
+    pub max_backoff_ms: u64,
+    /// How often the delivery worker polls for due deliveries.
+    #[serde(default = "default_webhook_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    /// Cap on API-created subscriptions per owner identity.
+    #[serde(default = "default_webhook_max_subscriptions")]
+    pub max_subscriptions_per_owner: u32,
+    /// Operator-declared subscriptions (read-only via the API). The signing
+    /// secret is read from the named environment variable at startup —
+    /// never inline in config.
+    #[serde(default)]
+    pub subscriptions: Vec<StaticWebhookSubscription>,
+}
+
+impl Default for WebhooksConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_http: false,
+            allow_private_ips: false,
+            allowed_hosts: vec![],
+            timeout_ms: default_webhook_timeout_ms(),
+            max_attempts: default_webhook_max_attempts(),
+            initial_backoff_ms: default_webhook_initial_backoff_ms(),
+            max_backoff_ms: default_webhook_max_backoff_ms(),
+            poll_interval_ms: default_webhook_poll_interval_ms(),
+            max_subscriptions_per_owner: default_webhook_max_subscriptions(),
+            subscriptions: vec![],
+        }
+    }
+}
+
+fn default_webhook_timeout_ms() -> u64 {
+    10_000
+}
+fn default_webhook_max_attempts() -> u32 {
+    8
+}
+fn default_webhook_initial_backoff_ms() -> u64 {
+    1_000
+}
+fn default_webhook_max_backoff_ms() -> u64 {
+    300_000
+}
+fn default_webhook_poll_interval_ms() -> u64 {
+    1_000
+}
+fn default_webhook_max_subscriptions() -> u32 {
+    20
+}
+
+/// One config-declared webhook subscription. `identity` is the identity
+/// snapshot row filters are evaluated against (e.g.
+/// `{x-tenant-id: acme}`; use `{x-role: admin}` only for a deliberate
+/// all-rows operator feed). It must be non-empty — anonymous subscriptions
+/// are refused.
+#[derive(Debug, Clone, Deserialize)]
+pub struct StaticWebhookSubscription {
+    pub name: String,
+    pub url: String,
+    /// Environment variable holding the HMAC signing secret.
+    pub secret_env: String,
+    pub tables: Vec<String>,
+    /// insert/update/delete; empty = all three.
+    #[serde(default)]
+    pub operations: Vec<String>,
+    #[serde(default = "default_true")]
+    pub include_row: bool,
+    #[serde(default)]
+    pub identity: std::collections::HashMap<String, String>,
 }
 
 /// Native PostgreSQL row-level security integration. When enabled, every
@@ -510,6 +621,101 @@ pub struct AuthConfig {
 
 // ── End Auth Configuration ────────────────────────────────────
 
+// ── OAuth Configuration (remote MCP) ───────────────────────────
+
+/// Built-in OAuth 2.1 authorization server so web MCP clients
+/// (Claude.ai, ChatGPT) can connect to `/mcp` with the authorization
+/// code + PKCE flow and dynamic client registration. Disabled by
+/// default; when enabled, misconfiguration refuses startup.
+/// See docs/oauth-remote-mcp.md.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Public origin of this server, e.g. `https://morphis.example.com`.
+    /// Must be https (http only for loopback) with no path.
+    #[serde(default)]
+    pub issuer: Option<String>,
+    /// Public MCP URL tokens are audience-scoped to.
+    /// Default: `{issuer}/mcp`.
+    #[serde(default)]
+    pub resource: Option<String>,
+    /// HS256 signing secret for access tokens. Prefer
+    /// `signing_secret_env` so the secret stays out of the config file.
+    #[serde(default)]
+    pub signing_secret: Option<String>,
+    /// Env var holding the signing secret.
+    /// Default: `MORPHIS_OAUTH_SIGNING_SECRET`.
+    #[serde(default)]
+    pub signing_secret_env: Option<String>,
+    #[serde(default = "default_access_token_ttl")]
+    pub access_token_ttl_secs: u64,
+    /// Refresh-token lifetime; 0 disables refresh tokens (clients must
+    /// re-authorize when the access token expires).
+    #[serde(default = "default_refresh_token_ttl")]
+    pub refresh_token_ttl_secs: u64,
+    #[serde(default = "default_code_ttl")]
+    pub authorization_code_ttl_secs: u64,
+    /// Scopes this server grants. Default: `["mcp"]`.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Allow RFC 7591 dynamic client registration (needed by
+    /// Claude.ai / ChatGPT). Disable to only accept `clients` below.
+    #[serde(default = "default_true")]
+    pub allow_dynamic_registration: bool,
+    /// Pre-registered clients (in addition to dynamically registered).
+    #[serde(default)]
+    pub clients: Vec<OAuthClientConfig>,
+    /// Login users for the `/authorize` page, with the JWT claims to
+    /// mint for each. At least one is required when enabled.
+    #[serde(default)]
+    pub users: Vec<OAuthUserConfig>,
+    /// Claim → header mappings for OAuth tokens. Empty = reuse
+    /// `mcp.auth.identity_mappings`, else sub/tenant_id/role defaults.
+    #[serde(default)]
+    pub identity_mappings: Vec<MCPIdentityMapping>,
+}
+
+fn default_access_token_ttl() -> u64 {
+    3600
+}
+fn default_refresh_token_ttl() -> u64 {
+    30 * 86_400
+}
+fn default_code_ttl() -> u64 {
+    120
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OAuthClientConfig {
+    pub client_id: String,
+    /// SHA-256 hex of the client secret. Omit for a public client
+    /// (PKCE-only).
+    #[serde(default)]
+    pub client_secret_sha256: Option<String>,
+    pub redirect_uris: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OAuthUserConfig {
+    pub username: String,
+    /// SHA-256 hex of the login password:
+    /// `printf %s 'password' | sha256sum`.
+    #[serde(default)]
+    pub password_sha256: Option<String>,
+    /// Env var holding the plaintext login password (alternative to
+    /// `password_sha256`; exactly one must be set).
+    #[serde(default)]
+    pub password_env: Option<String>,
+    /// JWT claims minted for this user; must include a non-empty `sub`.
+    /// Feed the same claims `identity_mappings` expect (e.g.
+    /// `tenant_id`, `role`) so row filters / RLS scope the token.
+    #[serde(default)]
+    pub claims: serde_json::Map<String, serde_json::Value>,
+}
+
+// ── End OAuth Configuration ────────────────────────────────────
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum RowFilterConfig {
@@ -819,7 +1025,98 @@ impl Config {
             l.default_limit,
             l.max_limit
         );
+        self.validate_webhooks()?;
         self.validate_identifiers()
+    }
+
+    /// Webhook guardrails are validated even when the feature is disabled,
+    /// so a bad value fails at config load instead of at first delivery.
+    /// URL/DNS (SSRF) checks live in `crate::webhooks`; this covers shape:
+    /// bounds, known readable tables, valid operations, named identity.
+    fn validate_webhooks(&self) -> anyhow::Result<()> {
+        let w = &self.webhooks;
+        anyhow::ensure!(w.timeout_ms >= 100, "webhooks.timeout_ms must be >= 100");
+        anyhow::ensure!(
+            (1..=32).contains(&w.max_attempts),
+            "webhooks.max_attempts must be between 1 and 32"
+        );
+        anyhow::ensure!(
+            w.initial_backoff_ms >= 10,
+            "webhooks.initial_backoff_ms must be >= 10"
+        );
+        anyhow::ensure!(
+            w.max_backoff_ms >= w.initial_backoff_ms,
+            "webhooks.max_backoff_ms must be >= initial_backoff_ms"
+        );
+        anyhow::ensure!(
+            w.poll_interval_ms >= 100,
+            "webhooks.poll_interval_ms must be >= 100"
+        );
+        anyhow::ensure!(
+            w.max_subscriptions_per_owner >= 1,
+            "webhooks.max_subscriptions_per_owner must be at least 1"
+        );
+        for host in &w.allowed_hosts {
+            let host = host.strip_prefix("*.").unwrap_or(host);
+            anyhow::ensure!(
+                !host.is_empty()
+                    && host
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')),
+                "invalid webhooks.allowed_hosts entry {host:?}"
+            );
+        }
+        let mut names = std::collections::HashSet::new();
+        for sub in &w.subscriptions {
+            check_ident("webhooks.subscriptions.name", &sub.name)?;
+            anyhow::ensure!(
+                names.insert(sub.name.clone()),
+                "duplicate webhooks.subscriptions name '{}'",
+                sub.name
+            );
+            anyhow::ensure!(
+                !sub.secret_env.is_empty()
+                    && sub
+                        .secret_env
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "webhooks.subscriptions.{}: secret_env must name an environment variable",
+                sub.name
+            );
+            anyhow::ensure!(
+                !sub.identity.is_empty() && sub.identity.values().all(|v| !v.trim().is_empty()),
+                "webhooks.subscriptions.{}: identity must be non-empty \
+                 (anonymous subscriptions are refused)",
+                sub.name
+            );
+            anyhow::ensure!(
+                !sub.tables.is_empty(),
+                "webhooks.subscriptions.{}: tables must not be empty",
+                sub.name
+            );
+            for table in &sub.tables {
+                let cfg = self.tables.get(table).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "webhooks.subscriptions.{}: unknown table '{table}'",
+                        sub.name
+                    )
+                })?;
+                anyhow::ensure!(
+                    cfg.crud.read,
+                    "webhooks.subscriptions.{}: table '{table}' is not readable",
+                    sub.name
+                );
+            }
+            for op in &sub.operations {
+                anyhow::ensure!(
+                    matches!(op.as_str(), "insert" | "update" | "delete"),
+                    "webhooks.subscriptions.{}: invalid operation '{op}' \
+                     (insert/update/delete)",
+                    sub.name
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Every config value that is interpolated into SQL (or used as a
@@ -1455,6 +1752,44 @@ search_indexes:
         )
         .unwrap();
         assert_eq!(cfg.tables["items"].table, "public.items");
+    }
+
+    #[test]
+    fn webhooks_defaults_and_static_subscription_validation() {
+        let base = r#"
+database: { url: "postgres://localhost/test" }
+server: {}
+tables:
+  items:
+    table: items
+    primary_key: [id]
+    columns: [{name: id, type: int}]
+"#;
+        let cfg = Config::from_yaml_str(base).unwrap();
+        assert!(!cfg.webhooks.enabled);
+        assert!(!cfg.webhooks.allow_http);
+        assert!(!cfg.webhooks.allow_private_ips);
+        assert_eq!(cfg.webhooks.max_attempts, 8);
+
+        let ok = format!(
+            "{base}webhooks:\n  enabled: true\n  subscriptions:\n    - name: sync\n      url: https://hooks.example.com/x\n      secret_env: HOOK_SECRET\n      tables: [items]\n      identity: {{ x-tenant-id: acme }}\n"
+        );
+        assert!(Config::from_yaml_str(&ok).is_ok());
+
+        // Anonymous static subscription, unknown table, bad operation and
+        // out-of-range retry bounds are all refused at load.
+        for bad in [
+            "webhooks:\n  subscriptions:\n    - { name: s, url: 'https://h.example/x', secret_env: S, tables: [items] }\n",
+            "webhooks:\n  subscriptions:\n    - { name: s, url: 'https://h.example/x', secret_env: S, tables: [nope], identity: {x-user-id: u} }\n",
+            "webhooks:\n  subscriptions:\n    - { name: s, url: 'https://h.example/x', secret_env: S, tables: [items], operations: [upsert], identity: {x-user-id: u} }\n",
+            "webhooks:\n  max_attempts: 0\n",
+            "webhooks:\n  allowed_hosts: ['bad host!']\n",
+        ] {
+            assert!(
+                Config::from_yaml_str(&format!("{base}{bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

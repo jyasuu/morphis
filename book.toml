@@ -1,0 +1,14 @@
+[book]
+title = "Morphis"
+description = "The database semantic layer for AI agents: safe, typed, audited MCP and GraphQL access to PostgreSQL, driven by one YAML config."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+# Fail the build if SUMMARY.md references a missing file instead of
+# silently creating a stub chapter.
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/jyasuu/morphis"

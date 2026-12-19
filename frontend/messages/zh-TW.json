@@ -1,6 +1,7 @@
 {
   "nav": {
-    "title": "Morphis Admin"
+    "title": "Morphis Admin",
+    "approvals": "審批"
   },
   "home": {
     "title": "資料實體",
@@ -86,6 +87,55 @@
   },
   "locale": {
     "switchTo": "English"
+  },
+  "approvals": {
+    "title": "變更審批",
+    "subtitle": "Agent 提出的寫入變更，等待人工決策。核准即套用變更；啟用 four-eyes 時提案者不能核准自己的變更。",
+    "all": "全部",
+    "refresh": "重新整理",
+    "retry": "重試",
+    "colStatus": "狀態",
+    "colTableOp": "資料表 / 操作",
+    "colProposer": "提案者",
+    "colReason": "原因",
+    "colCreated": "建立時間",
+    "colExpires": "到期時間",
+    "colApprover": "決策者",
+    "colDecided": "決策時間",
+    "colApplied": "套用時間",
+    "colError": "錯誤",
+    "colField": "欄位",
+    "colBefore": "變更前",
+    "colAfter": "變更後",
+    "pk": "主鍵",
+    "approve": "核准",
+    "reject": "拒絕",
+    "approveTitle": "核准並套用？",
+    "approveMessage": "將立即套用對 {table} 的 {operation} 變更。",
+    "rejectTitle": "拒絕此變更？",
+    "rejectMessage": "對 {table} 的 {operation} 變更將不會套用。",
+    "approved": "已核准並套用",
+    "rejected": "已拒絕",
+    "actionFailed": "操作失敗：{msg}",
+    "empty": "沒有變更請求",
+    "emptyHint": "你的身份在此狀態下看不到任何請求。",
+    "selectHint": "選擇一筆請求查看變更前/後差異。",
+    "disabled": "審批功能未啟用",
+    "disabledHint": "在 morphis 設定中啟用 approvals.enabled: true（並執行 morphis migrate）後，即可在此審批 Agent 提出的寫入。",
+    "unauthorized": "需要登入",
+    "unauthorizedHint": "變更請求僅顯示給已驗證的身份。",
+    "forbidden": "無權限",
+    "forbiddenHint": "你的身份無法審批變更請求。",
+    "unreachable": "無法連線到後端",
+    "loadFailed": "載入變更請求失敗",
+    "statuses": {
+      "pending": "待審批",
+      "approved": "已核准",
+      "applied": "已套用",
+      "rejected": "已拒絕",
+      "expired": "已過期",
+      "failed": "失敗"
+    }
   },
   "entity": {
     "materials": "材料",

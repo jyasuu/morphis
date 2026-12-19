@@ -96,6 +96,16 @@ export function NavBar() {
                 +{filtered.length - 5}
               </span>
             )}
+            <Link
+              href="/approvals"
+              className={`px-2.5 py-1 rounded-md transition-colors whitespace-nowrap ${
+                pathname === "/approvals"
+                  ? "bg-[#0d9488]/10 text-[#0d9488] font-medium"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--muted)]"
+              }`}
+            >
+              {t("nav.approvals") === "nav.approvals" ? "Approvals" : t("nav.approvals")}
+            </Link>
           </nav>
           {locales.map((l) => (
             <button

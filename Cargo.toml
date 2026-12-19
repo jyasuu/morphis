@@ -20,9 +20,18 @@ schemars = { version = "1", features = ["derive"] }
 tower-http = { version = "0.6.11", features = ["cors"] }
 serde_json = "1.0.150"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+hmac = "0.12"
+sha2 = "0.10"
+url = "2"
 futures = "0.3"
 rmcp = { version = "1.8", features = ["server", "macros", "schemars", "transport-streamable-http-server"] }
 identity-auth = { path = "identity-auth" }
+# OAuth authorization server (src/oauth.rs): JWT signing, PKCE/password
+# hashing, base64url, OS randomness. All already in the lockfile as
+# transitive deps of identity-auth/reqwest.
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+base64 = "0.22"
+getrandom = "0.3"
 
 [workspace]
 members = ["auth-proxy", "identity-auth"]

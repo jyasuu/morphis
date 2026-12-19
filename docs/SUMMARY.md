@@ -1,0 +1,23 @@
+# Summary
+
+[Introduction](introduction.md)
+
+- [Quick start](quickstart.md)
+  - [5-minute demo](demo.md)
+- [Configuration](configuration.md)
+  - [Semantic layer](semantic-layer.md)
+  - [Config & schema versioning](config-versioning.md)
+- [GraphQL API](graphql-api.md)
+- [MCP server](mcp.md)
+  - [OAuth for remote MCP](oauth-remote-mcp.md)
+- [Security & permissions](security.md)
+  - [RLS & search consistency](rls-and-search-consistency.md)
+  - [Agent write approvals](approvals.md)
+- [Search backends](search-backends.md)
+  - [Benchmark: Elasticsearch vs PGroonga](benchmarks/es-vs-pgroonga-2026-08-20.md)
+- [Change events (CDC)](cdc.md)
+  - [Data-change webhooks](webhooks.md)
+  - [pgx (pg_x) integration](pgx-integration.md)
+- [Architecture](architecture.md)
+- [Deployment](deployment.md)
+- [How Morphis compares](comparison.md)

@@ -1,6 +1,7 @@
 {
   "nav": {
-    "title": "Morphis Admin"
+    "title": "Morphis Admin",
+    "approvals": "Approvals"
   },
   "home": {
     "title": "Entities",
@@ -86,6 +87,55 @@
   },
   "locale": {
     "switchTo": "中文"
+  },
+  "approvals": {
+    "title": "Change approvals",
+    "subtitle": "Agent-proposed writes waiting for a human decision. Approving applies the change; proposers cannot approve their own change when four-eyes is on.",
+    "all": "All",
+    "refresh": "Refresh",
+    "retry": "Retry",
+    "colStatus": "Status",
+    "colTableOp": "Table / operation",
+    "colProposer": "Proposer",
+    "colReason": "Reason",
+    "colCreated": "Created",
+    "colExpires": "Expires",
+    "colApprover": "Decided by",
+    "colDecided": "Decided at",
+    "colApplied": "Applied at",
+    "colError": "Error",
+    "colField": "Field",
+    "colBefore": "Before",
+    "colAfter": "After",
+    "pk": "Primary key",
+    "approve": "Approve",
+    "reject": "Reject",
+    "approveTitle": "Approve and apply?",
+    "approveMessage": "This applies the proposed {operation} on {table} immediately.",
+    "rejectTitle": "Reject this change?",
+    "rejectMessage": "The proposed {operation} on {table} will not be applied.",
+    "approved": "Approved and applied",
+    "rejected": "Rejected",
+    "actionFailed": "Action failed: {msg}",
+    "empty": "No change requests",
+    "emptyHint": "Nothing in this state is visible to your identity.",
+    "selectHint": "Select a request to see its before/after diff.",
+    "disabled": "Approvals are not enabled",
+    "disabledHint": "Set approvals.enabled: true in the morphis config (and run morphis migrate) to review agent-proposed writes here.",
+    "unauthorized": "Sign-in required",
+    "unauthorizedHint": "Change requests are only shown to an authenticated identity.",
+    "forbidden": "Not allowed",
+    "forbiddenHint": "Your identity cannot review change requests.",
+    "unreachable": "Backend unreachable",
+    "loadFailed": "Failed to load change requests",
+    "statuses": {
+      "pending": "Pending",
+      "approved": "Approved",
+      "applied": "Applied",
+      "rejected": "Rejected",
+      "expired": "Expired",
+      "failed": "Failed"
+    }
   },
   "entity": {
     "materials": "Materials",

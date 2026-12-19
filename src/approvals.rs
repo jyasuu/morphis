@@ -34,6 +34,8 @@ pub struct ChangeRequest {
     pub error: Option<String>,
     pub created_at: String,
     pub expires_at: String,
+    pub decided_at: Option<String>,
+    pub applied_at: Option<String>,
 }
 
 pub fn row_hash(row: &serde_json::Value) -> String {
@@ -129,7 +131,7 @@ fn sql_cast(col_type: &ColumnType) -> &'static str {
 /// Column filters compare directly; subquery filters check the permission
 /// source. Fail-closed like the GraphQL resolvers: a filter whose identity
 /// header is absent makes the row invisible (admin role excepted).
-async fn row_visible_to(
+pub(crate) async fn row_visible_to(
     pool: &Pool<Postgres>,
     cfg: &TableConfig,
     row: &serde_json::Value,
@@ -538,7 +540,7 @@ async fn get_by_idempotency(
 ) -> anyhow::Result<Option<ChangeRequest>> {
     let row = sqlx::query(
         "SELECT id::text, table_name, operation, pk, changes, before_row, after_row, \
-         proposer, reason, status, approver, error, created_at::text, expires_at::text \
+         proposer, reason, status, approver, error, created_at::text, expires_at::text, decided_at::text, applied_at::text \
          FROM morphis.change_requests WHERE idempotency_key = $1",
     )
     .bind(key)
@@ -550,7 +552,7 @@ async fn get_by_idempotency(
 pub async fn get(pool: &Pool<Postgres>, id: &str) -> anyhow::Result<Option<ChangeRequest>> {
     let row = sqlx::query(
         "SELECT id::text, table_name, operation, pk, changes, before_row, after_row, \
-         proposer, reason, status, approver, error, created_at::text, expires_at::text \
+         proposer, reason, status, approver, error, created_at::text, expires_at::text, decided_at::text, applied_at::text \
          FROM morphis.change_requests WHERE id = $1::uuid",
     )
     .bind(id)
@@ -699,7 +701,7 @@ pub async fn list(
     .await;
     let rows = sqlx::query(
         "SELECT id::text, table_name, operation, pk, changes, before_row, after_row, \
-         proposer, reason, status, approver, error, created_at::text, expires_at::text \
+         proposer, reason, status, approver, error, created_at::text, expires_at::text, decided_at::text, applied_at::text \
          FROM morphis.change_requests \
          WHERE ($1::text IS NULL OR status = $1) ORDER BY created_at DESC LIMIT $2",
     )
@@ -726,6 +728,8 @@ fn row_to_request(row: sqlx::postgres::PgRow) -> ChangeRequest {
         error: row.get(11),
         created_at: row.get(12),
         expires_at: row.get(13),
+        decided_at: row.get(14),
+        applied_at: row.get(15),
     }
 }
 
@@ -750,7 +754,7 @@ pub async fn reject(
     identity: &Identity,
     id: &str,
 ) -> anyhow::Result<ChangeRequest> {
-    check_approvals_action(config, identity)?;
+    check_decider(config, identity)?;
     let request = get(pool, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("change request not found"))?;
@@ -1072,6 +1076,8 @@ mod tests {
             error: None,
             created_at: String::new(),
             expires_at: String::new(),
+            decided_at: None,
+            applied_at: None,
         };
         let out = redact(&config, &request);
         assert!(out.before_row.as_ref().unwrap().get("name").is_none());

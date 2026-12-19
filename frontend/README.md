@@ -34,3 +34,16 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+## Approvals page
+
+`/approvals` reviews agent-proposed writes (see `../docs/approvals.md`):
+status filter, per-field before/after diff, approve/reject with
+confirmation. Browser calls go to the server-side proxy routes
+`app/api/approvals` / `app/api/approvals/[id]/[action]`, which forward the
+session identity exactly like `app/api/graphql` (OIDC token, else
+self-signed HS256 JWT via `AUTH_PROXY_JWT_SECRET`, else identity headers)
+and return 401 with no data when there is no session. When the backend has
+`approvals.enabled: false` the page shows a "not enabled" state instead of
+an error. Note: a table/entity named `approvals` would be shadowed by this
+static route.

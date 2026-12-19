@@ -22,5 +22,7 @@ export default auth((req) => {
 });
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|icon.svg|locales|api/graphql).*)"],
+  // api/graphql and api/approvals are excluded: those route handlers do
+  // their own session check and return 401 JSON instead of a login redirect.
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|icon.svg|locales|api/graphql|api/approvals).*)"],
 };

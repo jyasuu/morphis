@@ -103,8 +103,11 @@ services:
     volumes:
       - ./rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
 
+  # pgx (jyasuu/pg_x) is an external sidecar binary, not vendored code;
+  # see docs/pgx-integration.md. The default tag is mutable — pin by
+  # digest in production via PGX_IMAGE=ghcr.io/jyasuu/pg_x@sha256:...
   pgx-listen-rabbitmq:
-    image: ghcr.io/jyasuu/pg_x:main
+    image: ${PGX_IMAGE:-ghcr.io/jyasuu/pg_x:main}
     command:
       - "listen"
       - "-C"
@@ -118,6 +121,12 @@ services:
       - "pgx.notify"
       - "--mode"
       - "contract"
+      # Never silently drop a reindex event when the internal buffer is
+      # full (pgx default is drop_oldest); backpressure to PostgreSQL
+      # instead. Payloads are tiny ({"mat_no": ...}) and the downstream
+      # is a durable RabbitMQ queue.
+      - "--channel-full-behavior"
+      - "block"
     environment:
       DATABASE_URL: postgres://postgres:postgres@db:5432/morphis
     volumes:
@@ -132,7 +141,7 @@ services:
     restart: unless-stopped
 
   pgx-consume:
-    image: ghcr.io/jyasuu/pg_x:main
+    image: ${PGX_IMAGE:-ghcr.io/jyasuu/pg_x:main}
     command:
       - "consume"
       - "--source"
@@ -153,6 +162,9 @@ services:
       - "material"
       - "--on-error"
       - "lenient"
+      # Dedupe RabbitMQ redeliveries in-process; --id-field already makes
+      # the ES write an upsert, this also skips the recomposition.
+      - "--idempotent"
     environment:
       DATABASE_URL: postgres://postgres:postgres@db:5432/morphis
     volumes:

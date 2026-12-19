@@ -13,11 +13,15 @@ const defaultColorMap: Record<string, string> = {
 interface Props {
   value: string;
   colorMap?: Record<string, string>;
+  /** Color lookup key when `value` is a localized label. */
+  colorKey?: string;
 }
 
-export function StatusBadge({ value, colorMap }: Props) {
+export function StatusBadge({ value, colorMap, colorKey }: Props) {
   const combined = { ...defaultColorMap, ...colorMap };
-  const classes = combined[value.toLowerCase()] ?? "bg-blue-100 text-blue-700 border-blue-300";
+  const classes =
+    combined[(colorKey ?? value).toLowerCase()] ??
+    "bg-blue-100 text-blue-700 border-blue-300";
   return (
     <span className={`inline-block px-2.5 py-0.5 rounded-full text-xs font-medium border ${classes}`}>
       {value}

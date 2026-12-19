@@ -23,7 +23,8 @@
 //! [`events`], [`quality`].
 //!
 //! **Internal but public** (`#[doc(hidden)]`, no stability guarantee): the
-//! `approvals`, `auth` and `migrate` modules, plus everything else inside
+//! `approvals`, `auth`, `migrate` and `oauth` modules, plus everything else inside
+//! `approvals`, `auth`, `migrate` and `webhooks` modules, plus everything else inside
 //! `mcp` beyond `build_mcp_router`. They are `pub` only because the
 //! `morphis` binary is a separate crate that wires them together; they may
 //! change or disappear in any release. Table/search internals under
@@ -40,8 +41,12 @@ pub mod introspect;
 pub mod mcp;
 #[doc(hidden)]
 pub mod migrate;
+#[doc(hidden)]
+pub mod oauth;
 pub mod quality;
 pub mod schema;
 pub mod semantic;
+#[doc(hidden)]
+pub mod webhooks;
 
 pub use config::Config;

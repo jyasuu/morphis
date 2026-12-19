@@ -62,6 +62,17 @@ mcp:
       - claim: role
         header: X-Role
 
+# OAuth for remote MCP clients (Claude.ai / ChatGPT). Off by default;
+# see docs/oauth-remote-mcp.md. Signing secret via env
+# MORPHIS_OAUTH_SIGNING_SECRET (>= 32 bytes).
+# oauth:
+#   enabled: true
+#   issuer: "https://morphis.example.com"
+#   users:
+#     - username: leo
+#       password_sha256: "<sha256 hex of the login password>"
+#       claims: { sub: "user-1", tenant_id: "tenant-a", role: "editor" }
+
 tables:
   materials:
     table: materials
