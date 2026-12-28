@@ -11,8 +11,10 @@
 //! Depth counts nested fields: a root field is 1, so `{ materialsList { name } }`
 //! has depth 2.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use crate::config::{Config, RelationType};
 
 use async_graphql::extensions::{Extension, ExtensionContext, ExtensionFactory, NextParseQuery};
 use async_graphql::parser::types::{
@@ -151,6 +153,203 @@ fn selection_depth(
         deepest = deepest.max(depth);
     }
     deepest
+}
+
+/// Rough pre-execution cost estimate from the parsed document: expanded
+/// field occurrences (aliases and fragment spreads count per site, string
+/// literals and argument values never count) scaled by fan-out fields —
+/// `{table}List`, `search{Index}`/`search{Index}Page`, and `has_many`
+/// relation fields, each of which can return many rows per parent row.
+/// Nested fan-out compounds (`list -> has_many -> has_many` multiplies row
+/// counts per level), so each fan-out level past the first quadruples the
+/// estimate. Deliberately conservative: `@skip`/`@include` are not
+/// evaluated, and a nested column sharing a `has_many` relation's name
+/// counts as fan-out. Complements, not replaces, the depth/complexity
+/// limits enforced by the schema. Unparseable queries estimate 0 — the
+/// schema reports the parse error itself.
+pub(crate) fn estimate_cost(query: &str, operation_name: Option<&str>, config: &Config) -> u64 {
+    let Ok(doc) = async_graphql::parser::parse_query(query) else {
+        return 0;
+    };
+    let fanout = FanoutNames::from_config(config);
+    let mut memo = HashMap::new();
+    let mut stats = CostStats::default();
+    let mut visit = |set: &SelectionSet, memo: &mut HashMap<_, _>| {
+        let mut visiting = Vec::new();
+        stats.merge(selection_stats(
+            set,
+            &doc.fragments,
+            &fanout,
+            true,
+            0,
+            &mut visiting,
+            memo,
+        ));
+    };
+    match &doc.operations {
+        DocumentOperations::Single(op) => visit(&op.node.selection_set.node, &mut memo),
+        DocumentOperations::Multiple(ops) => {
+            // Only the named operation executes; without a name GraphQL
+            // validation rejects the document, so counting all is safe.
+            let selected: Vec<_> = match operation_name {
+                Some(name) => ops
+                    .iter()
+                    .filter(|(op_name, _)| op_name.as_str() == name)
+                    .map(|(_, op)| op)
+                    .collect(),
+                None => ops.values().collect(),
+            };
+            for op in selected {
+                visit(&op.node.selection_set.node, &mut memo);
+            }
+        }
+    }
+    let nesting = 4u64.saturating_pow(stats.max_fanout_depth.saturating_sub(1) as u32);
+    stats
+        .fields
+        .saturating_mul(1 + stats.fanouts)
+        .saturating_mul(nesting)
+}
+
+/// Field names that return many rows per parent row, derived from config
+/// (exact names, never substring matches against the query text).
+struct FanoutNames {
+    /// Root fields: `{table}List`, `search{Index}`, `search{Index}Page`.
+    root: HashSet<String>,
+    /// Nested `has_many` relation field names from every table.
+    relation: HashSet<String>,
+}
+
+impl FanoutNames {
+    fn from_config(config: &Config) -> Self {
+        let mut root = HashSet::new();
+        let mut relation = HashSet::new();
+        for (name, table) in &config.tables {
+            root.insert(format!("{name}List"));
+            root.insert(format!("{name}ListPage"));
+            // An aggregate scans the whole in-scope set like a list does.
+            root.insert(format!("{name}Aggregate"));
+            root.insert(format!("{name}AggregateGroup"));
+            for rel in &table.relations {
+                if matches!(rel.rel_type, RelationType::HasMany) {
+                    relation.insert(rel.name.clone());
+                }
+            }
+        }
+        for index in &config.search_indexes {
+            let base = format!("search{}", super::util::capitalize_first(&index.index));
+            root.insert(format!("{base}Page"));
+            root.insert(base);
+        }
+        Self { root, relation }
+    }
+
+    fn is_fanout(&self, field: &str, at_root: bool) -> bool {
+        if at_root {
+            self.root.contains(field)
+        } else {
+            self.relation.contains(field)
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct CostStats {
+    fields: u64,
+    fanouts: u64,
+    /// Deepest chain of nested fan-out fields on any path (relative to
+    /// the selection set these stats describe, so fragment stats memoise).
+    max_fanout_depth: u64,
+}
+
+impl CostStats {
+    fn merge(&mut self, other: CostStats) {
+        self.fields = self.fields.saturating_add(other.fields);
+        self.fanouts = self.fanouts.saturating_add(other.fanouts);
+        self.max_fanout_depth = self.max_fanout_depth.max(other.max_fanout_depth);
+    }
+}
+
+/// Recursion cap for cost estimation: far above any legitimate depth
+/// limit, low enough that adversarial nesting cannot overflow the stack
+/// here. Past the cap the estimate saturates, i.e. the query is rejected
+/// by the cost ceiling (depth limiting would reject it anyway).
+const MAX_COST_RECURSION: usize = 128;
+
+fn selection_stats(
+    set: &SelectionSet,
+    fragments: &HashMap<Name, Positioned<FragmentDefinition>>,
+    fanout: &FanoutNames,
+    at_root: bool,
+    recursion: usize,
+    visiting: &mut Vec<Name>,
+    memo: &mut HashMap<(Name, bool), CostStats>,
+) -> CostStats {
+    if recursion > MAX_COST_RECURSION {
+        return CostStats {
+            fields: u64::MAX / 4,
+            fanouts: 1,
+            max_fanout_depth: 1,
+        };
+    }
+    let mut stats = CostStats::default();
+    for item in &set.items {
+        match &item.node {
+            Selection::Field(field) => {
+                let is_fanout = fanout.is_fanout(field.node.name.node.as_str(), at_root);
+                let mut child = selection_stats(
+                    &field.node.selection_set.node,
+                    fragments,
+                    fanout,
+                    false,
+                    recursion + 1,
+                    visiting,
+                    memo,
+                );
+                child.fields = child.fields.saturating_add(1);
+                if is_fanout {
+                    child.fanouts = child.fanouts.saturating_add(1);
+                    child.max_fanout_depth += 1;
+                }
+                stats.merge(child);
+            }
+            Selection::InlineFragment(inline) => {
+                stats.merge(selection_stats(
+                    &inline.node.selection_set.node,
+                    fragments,
+                    fanout,
+                    at_root,
+                    recursion + 1,
+                    visiting,
+                    memo,
+                ));
+            }
+            Selection::FragmentSpread(spread) => {
+                let name = &spread.node.fragment_name.node;
+                let key = (name.clone(), at_root);
+                if let Some(cached) = memo.get(&key) {
+                    stats.merge(*cached);
+                } else if visiting.contains(name) {
+                    // A cycle; validation rejects it right after parsing.
+                } else if let Some(def) = fragments.get(name) {
+                    visiting.push(name.clone());
+                    let frag_stats = selection_stats(
+                        &def.node.selection_set.node,
+                        fragments,
+                        fanout,
+                        at_root,
+                        recursion + 1,
+                        visiting,
+                        memo,
+                    );
+                    visiting.pop();
+                    memo.insert(key, frag_stats);
+                    stats.merge(frag_stats);
+                }
+            }
+        }
+    }
+    stats
 }
 
 #[cfg(test)]

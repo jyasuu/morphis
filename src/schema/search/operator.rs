@@ -70,6 +70,7 @@ fn operator_type_name(col_type: &ColumnType) -> &'static str {
         ColumnType::Int => "IntOperatorsInput",
         ColumnType::Int64 => "BigIntOperatorsInput",
         ColumnType::Float => "FloatOperatorsInput",
+        ColumnType::Numeric => "NumericOperatorsInput",
         ColumnType::Boolean => "BooleanOperatorsInput",
         _ => "StringOperatorsInput",
     }
@@ -98,6 +99,7 @@ pub(crate) fn operator_inputs() -> Vec<InputObject> {
         build_operator_input("IntOperatorsInput", TypeRef::INT, NUMERIC_OPERATORS),
         build_operator_input("BigIntOperatorsInput", "BigInt", NUMERIC_OPERATORS),
         build_operator_input("FloatOperatorsInput", TypeRef::FLOAT, NUMERIC_OPERATORS),
+        build_operator_input("NumericOperatorsInput", "Numeric", NUMERIC_OPERATORS),
         build_operator_input("BooleanOperatorsInput", TypeRef::BOOLEAN, BOOLEAN_OPERATORS),
     ]
 }

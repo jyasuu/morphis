@@ -95,6 +95,9 @@ async fn run_checks_inner(pool: &Pool<Postgres>, config: &Config) -> anyhow::Res
             if col.is_protected() {
                 continue;
             }
+            // Numeric is deliberately excluded: min/max here are f64, and
+            // reporting an approximate range for an exact-decimal column
+            // would misstate it. Null-rate/distinct still apply.
             let numeric = matches!(
                 col.col_type,
                 ColumnType::Int | ColumnType::Int64 | ColumnType::Float
@@ -150,14 +153,18 @@ async fn run_checks_inner(pool: &Pool<Postgres>, config: &Config) -> anyhow::Res
                 continue;
             }
             let (local, foreign) = pairs[0];
-            let sql = format!(
-                "SELECT count(*) FROM {t} child WHERE child.{l} IS NOT NULL AND NOT EXISTS \
-                 (SELECT 1 FROM {p} parent WHERE parent.{f}::text = child.{l}::text)",
-                t = ident(&cfg.table),
-                l = ident(local),
-                p = ident(&rel.table),
-                f = ident(foreign),
-            );
+            // rel.table is the target's config key, not its physical table:
+            // the physical name may be schema-qualified (`vapcadm.mat_mara`)
+            // while the key is a plain identifier. Resolve through config,
+            // like the GraphQL relation field does.
+            let Some(parent_cfg) = config.tables.get(&rel.table) else {
+                warnings.push(format!(
+                    "{name}.{} relation target '{}' is not a configured table; orphan check skipped",
+                    rel.name, rel.table
+                ));
+                continue;
+            };
+            let sql = orphan_sql(&cfg.table, local, &parent_cfg.table, foreign);
             let orphans: i64 = sqlx::query(&sql).fetch_one(pool).await?.get(0);
             if orphans > 0 {
                 warnings.push(format!(
@@ -186,6 +193,19 @@ async fn run_checks_inner(pool: &Pool<Postgres>, config: &Config) -> anyhow::Res
     })
 }
 
+/// Orphan-FK count SQL. Both table arguments are physical names (possibly
+/// schema-qualified), never config keys.
+fn orphan_sql(child_table: &str, local: &str, parent_table: &str, foreign: &str) -> String {
+    format!(
+        "SELECT count(*) FROM {t} child WHERE child.{l} IS NOT NULL AND NOT EXISTS \
+         (SELECT 1 FROM {p} parent WHERE parent.{f}::text = child.{l}::text)",
+        t = ident(child_table),
+        l = ident(local),
+        p = ident(parent_table),
+        f = ident(foreign),
+    )
+}
+
 /// Background schedule: run checks every `interval_secs`, log warnings.
 pub fn spawn_schedule(pool: Pool<Postgres>, config: std::sync::Arc<Config>) {
     let interval = config.quality.interval_secs;
@@ -210,4 +230,26 @@ pub fn spawn_schedule(pool: Pool<Postgres>, config: std::sync::Arc<Config>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orphan_sql_uses_physical_schema_qualified_tables() {
+        // Regression: the parent side used the relation's config key
+        // (`mat_mara`) as a physical table name, so with schema-qualified
+        // tables (`vapcadm.mat_mara`) the orphan check queried an
+        // unqualified table and the whole quality run errored out.
+        let sql = orphan_sql("vapcadm.mat_makt", "matnr", "vapcadm.mat_mara", "matnr");
+        assert!(
+            sql.contains("FROM \"vapcadm\".\"mat_makt\" child"),
+            "sql: {sql}"
+        );
+        assert!(
+            sql.contains("FROM \"vapcadm\".\"mat_mara\" parent"),
+            "sql: {sql}"
+        );
+    }
 }

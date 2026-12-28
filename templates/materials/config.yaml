@@ -350,5 +350,9 @@ tables:
       user_column: user_id
       cache_ttl_secs: 30
 security:
+  # auth disabled + non-loopback bind: identity headers trusted as sent.
+  # Only safe behind auth-proxy/SSO as sole ingress (see docs/security.md);
+  # remove this flag (and enable auth) before exposing morphis directly.
+  allow_insecure_identity_headers: true
   read_only: true
   audit_log: true

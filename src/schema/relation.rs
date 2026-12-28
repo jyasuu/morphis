@@ -5,7 +5,7 @@ use async_graphql::dynamic::FieldValue;
 use serde_json::Value;
 use sqlx::{Pool, Postgres};
 
-use crate::config::{RowFilterConfig, quote_ident};
+use crate::config::{ColumnConfig, RowFilterConfig, quote_ident};
 
 use super::Identity;
 use super::db;
@@ -27,8 +27,15 @@ pub(crate) struct RelSpec {
     pub foreign_fields: Vec<String>,
     /// `true` for has_many, `false` for belongs_to / has_one.
     pub is_list: bool,
-    /// `t.pk1, t.pk2` ordering for has_many; empty otherwise.
+    /// `t.pk1, t.pk2` ordering by the related primary key.
     pub order_by: String,
+    /// Configured columns of the related table; fetched explicitly so the
+    /// per-parent cap window column never leaks into child objects.
+    pub columns: Vec<String>,
+    /// Per-parent child cap (`limits.max_relation_children` for has_many,
+    /// 1 for belongs_to/has_one): relations take no caller `limit`, so the
+    /// batch query itself must bound the fan-out.
+    pub max_children: u64,
     /// Precompiled row-filter clauses (` AND col = $2 ...`), empty when no
     /// filters apply to the current identity.
     pub filter_suffix: String,
@@ -67,18 +74,21 @@ impl RelationLoader {
 pub(crate) fn build_filter_suffix(
     identity: &Identity,
     row_filters: &[RowFilterConfig],
+    columns: &[ColumnConfig],
     fk_param_count: usize,
 ) -> (String, Vec<String>) {
     let mut suffix = String::new();
     let mut params: Vec<String> = vec![String::new(); fk_param_count];
-    apply_row_filters(&mut suffix, &mut params, identity, row_filters);
+    apply_row_filters(&mut suffix, &mut params, identity, row_filters, columns);
     let filter_params = params.split_off(fk_param_count);
     (suffix, filter_params)
 }
 
 /// Build the single SQL statement that fetches children for every key in a
 /// group. FK columns are compared as text (`::text = ANY($1)`), matching the
-/// batch-enrichment dialect, so int and string FKs need no cast. has_many uses
+/// batch-enrichment dialect, so int and string FKs need no cast. Children
+/// are capped per parent (`max_children`, PK order) via a ROW_NUMBER window
+/// after row filters. has_many uses
 /// `json_agg` ordered by the relation's primary key; belongs_to returns the
 /// same shape and the caller keeps at most one row per parent.
 pub(crate) fn build_batch_query(spec: &RelSpec) -> String {
@@ -106,13 +116,29 @@ pub(crate) fn build_batch_query(spec: &RelSpec) -> String {
     } else {
         String::new()
     };
+    // Per-parent cap: rank children within each FK group (PK order, so
+    // truncation is deterministic) and keep at most `max_children`. The
+    // window runs after the row-filter suffix, so filters apply before
+    // ranking — a filtered-out child never consumes a slot.
+    let cols = spec
+        .columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let partition = fk_exprs.join(", ");
+    let window_order = spec.order_by.replace("t.", "");
     format!(
-        "SELECT ARRAY[{fk_list}] AS __fk, COALESCE(json_agg(row_to_json(t){order}), '[]'::json)::text AS __children FROM (SELECT * FROM {table} WHERE {where_clause}{filter_suffix}) t GROUP BY ARRAY[{fk_list}]",
+        "SELECT ARRAY[{fk_list}] AS __fk, COALESCE(json_agg(row_to_json(t){order}), '[]'::json)::text AS __children FROM (SELECT {cols} FROM (SELECT {cols}, ROW_NUMBER() OVER (PARTITION BY {partition} ORDER BY {window_order}) AS __rn FROM {table} WHERE {where_clause}{filter_suffix}) capped WHERE __rn <= {cap}) t GROUP BY ARRAY[{fk_list}]",
         fk_list = fk_exprs.join(", "),
         table = quote_ident(&spec.table),
         where_clause = where_clause,
         filter_suffix = spec.filter_suffix,
         order = order,
+        cols = cols,
+        partition = partition,
+        window_order = window_order,
+        cap = spec.max_children,
     )
 }
 
@@ -203,11 +229,9 @@ mod tests {
             table: table.into(),
             foreign_fields: vec![foreign.into()],
             is_list,
-            order_by: if is_list {
-                "t.pk1, t.pk2".into()
-            } else {
-                String::new()
-            },
+            order_by: "t.pk1, t.pk2".into(),
+            columns: vec![foreign.into(), "pk1".into(), "pk2".into()],
+            max_children: if is_list { 1000 } else { 1 },
             filter_suffix: String::new(),
             filter_params: vec![],
         }
@@ -217,9 +241,27 @@ mod tests {
     fn batch_query_single_fk_uses_any() {
         let s = spec("sizes", "mat_no", true);
         let sql = build_batch_query(&s);
-        assert!(sql.contains("FROM (SELECT * FROM \"sizes\" WHERE \"mat_no\"::text = ANY($1)) t"));
+        assert!(sql.contains("FROM \"sizes\" WHERE \"mat_no\"::text = ANY($1)"));
         assert!(sql.contains("AS __fk"));
         assert!(sql.contains("json_agg(row_to_json(t) ORDER BY t.pk1, t.pk2)"));
+    }
+
+    #[test]
+    fn batch_query_caps_children_per_parent_after_filters() {
+        let mut s = spec("sizes", "mat_no", true);
+        s.max_children = 5;
+        s.filter_suffix = " AND \"tenant_id\" = $2".into();
+        s.filter_params = vec!["tenant-a".into()];
+        let sql = build_batch_query(&s);
+        assert!(
+            sql.contains("ROW_NUMBER() OVER (PARTITION BY \"mat_no\"::text ORDER BY pk1, pk2)"),
+            "{sql}"
+        );
+        assert!(sql.contains("WHERE __rn <= 5"), "{sql}");
+        // Row filter is inside the window subquery (before ranking), and
+        // the window column is not selected into child objects.
+        assert!(sql.find("tenant_id").unwrap() < sql.find("__rn <=").unwrap());
+        assert!(!sql.contains("SELECT *, ROW_NUMBER"), "{sql}");
     }
 
     #[test]
@@ -227,7 +269,10 @@ mod tests {
         let s = spec("materials", "mat_no", false);
         let sql = build_batch_query(&s);
         assert!(sql.contains("WHERE \"mat_no\"::text = ANY($1)"));
-        assert!(!sql.contains("ORDER BY"), "belongs_to must not order");
+        // No json_agg ordering for a single child, but the cap window
+        // still ranks by PK so the kept row is deterministic.
+        assert!(!sql.contains("json_agg(row_to_json(t) ORDER BY"), "{sql}");
+        assert!(sql.contains("__rn <= 1"), "belongs_to caps at 1: {sql}");
     }
 
     #[test]
@@ -237,6 +282,8 @@ mod tests {
             foreign_fields: vec!["a".into(), "b".into()],
             is_list: true,
             order_by: "t.pk1".into(),
+            columns: vec!["a".into(), "b".into(), "pk1".into()],
+            max_children: 1000,
             filter_suffix: String::new(),
             filter_params: vec![],
         };
@@ -261,7 +308,7 @@ mod tests {
         let s = spec("sizes", "mat_no", true);
         let sql = build_batch_query(&s);
         assert_eq!(sql.matches("ANY(").count(), 1, "one batch query, one ANY");
-        assert_eq!(sql.matches("WHERE").count(), 1, "one WHERE clause");
+        assert_eq!(sql.matches("WHERE").count(), 2, "FK filter + cap window");
     }
 
     fn identity_with(header: &str, value: &str) -> Identity {
@@ -281,23 +328,24 @@ mod tests {
     #[test]
     fn filter_suffix_offsets_params_after_fk_binds() {
         let identity = identity_with("x-tenant-id", "tenant-a");
-        let (suffix, params) = build_filter_suffix(&identity, &[column_filter()], 1);
-        assert_eq!(suffix, " AND \"tenant_id\" = $2");
+        let (suffix, params) = build_filter_suffix(&identity, &[column_filter()], &[], 1);
+        assert_eq!(suffix, " AND \"tenant_id\"::text = $2");
         assert_eq!(params, vec!["tenant-a"]);
     }
 
     #[test]
     fn filter_suffix_offsets_composite_fk() {
         let identity = identity_with("x-tenant-id", "tenant-b");
-        let (suffix, params) = build_filter_suffix(&identity, &[column_filter()], 2);
-        assert_eq!(suffix, " AND \"tenant_id\" = $3");
+        let (suffix, params) = build_filter_suffix(&identity, &[column_filter()], &[], 2);
+        assert_eq!(suffix, " AND \"tenant_id\"::text = $3");
         assert_eq!(params, vec!["tenant-b"]);
     }
 
     #[test]
     fn filter_suffix_denies_without_identity_match() {
         // Fail-closed: missing identity header denies all related rows.
-        let (suffix, params) = build_filter_suffix(&Identity::default(), &[column_filter()], 1);
+        let (suffix, params) =
+            build_filter_suffix(&Identity::default(), &[column_filter()], &[], 1);
         assert_eq!(suffix, " AND 1 = 0");
         assert!(params.is_empty());
     }

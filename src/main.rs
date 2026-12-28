@@ -1,6 +1,6 @@
 use morphis::{
-    approvals, auth, config, db, events, introspect, mcp, migrate, oauth, quality, schema,
-    semantic, webhooks,
+    approvals, auth, config, config_diff, db, doctor, events, introspect, mcp, metrics, migrate,
+    oauth, quality, schema, semantic, webhooks,
 };
 
 use std::sync::Arc;
@@ -75,7 +75,8 @@ async fn main() -> anyhow::Result<()> {
                 let config = config::Config::from_file(path)?;
                 let doc = semantic::export(&config);
                 if let Some(name) = &store_name {
-                    let pool = db::connect(&config.database).await?;
+                    let pool =
+                        db::connect(&config.database, config.limits.query_timeout_ms).await?;
                     semantic::store(&pool, name, &doc).await?;
                     eprintln!("stored semantic document '{name}'");
                 }
@@ -94,7 +95,8 @@ async fn main() -> anyhow::Result<()> {
                 if let Some(name) = &store_name {
                     let config_path = config_arg.as_deref().unwrap_or("config.yaml");
                     let config = config::Config::from_file(config_path)?;
-                    let pool = db::connect(&config.database).await?;
+                    let pool =
+                        db::connect(&config.database, config.limits.query_timeout_ms).await?;
                     semantic::store(&pool, name, &doc).await?;
                     eprintln!("stored semantic document '{name}'");
                 }
@@ -110,6 +112,108 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("config-diff") {
+        let mut json = false;
+        let mut allow_loosening = false;
+        let mut paths: Vec<&str> = Vec::new();
+        for arg in &args[1..] {
+            match arg.as_str() {
+                "--json" => json = true,
+                "--allow-loosening" => allow_loosening = true,
+                other if other.starts_with("--") => {
+                    eprintln!("unknown argument: {other}");
+                    std::process::exit(2);
+                }
+                other => paths.push(other),
+            }
+        }
+        if paths.len() != 2 {
+            eprintln!(
+                "usage: morphis config-diff <old.yaml> <new.yaml> [--json] [--allow-loosening]"
+            );
+            std::process::exit(2);
+        }
+        let load = |path: &str| match config::Config::from_file(path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("config-diff: cannot load {path}: {e:#}");
+                std::process::exit(2);
+            }
+        };
+        let report = config_diff::diff(&load(paths[0]), &load(paths[1]));
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if report.findings.is_empty() {
+            println!("no API-surface changes");
+        } else {
+            for finding in &report.findings {
+                let tag = match finding.severity {
+                    config_diff::Severity::Breaking => "BREAKING",
+                    config_diff::Severity::Security => "SECURITY",
+                    config_diff::Severity::Info => "info",
+                };
+                println!("{tag}: {}", finding.message);
+            }
+            println!(
+                "{} breaking, {} security, {} info",
+                report.count(config_diff::Severity::Breaking),
+                report.count(config_diff::Severity::Security),
+                report.count(config_diff::Severity::Info)
+            );
+        }
+        if report.fails(allow_loosening) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("doctor") {
+        let mut json = false;
+        let mut offline = false;
+        let mut strict = false;
+        let mut path = "config.yaml";
+        for arg in &args[1..] {
+            match arg.as_str() {
+                "--json" => json = true,
+                "--offline" => offline = true,
+                "--strict" => strict = true,
+                other if other.starts_with("--") => {
+                    eprintln!("unknown argument: {other}");
+                    std::process::exit(2);
+                }
+                other => path = other,
+            }
+        }
+        let config = match config::Config::from_file(path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("doctor: cannot load {path}: {e:#}");
+                std::process::exit(2);
+            }
+        };
+        let report = doctor::run(&config, offline).await;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            for finding in &report.findings {
+                let tag = match finding.severity {
+                    doctor::Severity::Error => "ERROR",
+                    doctor::Severity::Warn => "warn",
+                    doctor::Severity::Info => "ok",
+                };
+                println!("{tag} [{}]: {}", finding.check, finding.message);
+            }
+            println!(
+                "{} error(s), {} warning(s), {} ok",
+                report.count(doctor::Severity::Error),
+                report.count(doctor::Severity::Warn),
+                report.count(doctor::Severity::Info)
+            );
+        }
+        if report.fails(strict) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if matches!(
         args.first().map(String::as_str),
         Some("quality" | "migrate" | "drift" | "migration-draft")
@@ -121,7 +225,7 @@ async fn main() -> anyhow::Result<()> {
             print!("{}", migrate::draft_migration(&config));
             return Ok(());
         }
-        let pool = db::connect(&config.database).await?;
+        let pool = db::connect(&config.database, 0).await?;
 
         for note in migrate::check_compat(&pool).await.unwrap_or_default() {
             tracing::warn!("{note}");
@@ -166,7 +270,7 @@ async fn main() -> anyhow::Result<()> {
         Some("--help" | "-h" | "help")
     ) {
         println!(
-            "morphis — the database semantic layer for AI agents\n\nUSAGE:\n  morphis                     start the server (MORPHIS_CONFIG=config.yaml)\n  morphis introspect <url> [--schema public] [--out config.yaml]\n                              generate a config draft from an existing Postgres\n  morphis migrate [config.yaml]        apply morphis schema migrations\n  morphis drift [config.yaml]          report config/database schema drift (exit 1 on drift)\n  morphis migration-draft [config.yaml] print migration SQL draft for review (never applied)\n  morphis quality [config.yaml]        run data-quality checks\n  morphis semantic export [config.yaml] | import-dbt <file>\n                              export semantic definitions / import dbt semantic layer"
+            "morphis — the database semantic layer for AI agents\n\nUSAGE:\n  morphis                     start the server (MORPHIS_CONFIG=config.yaml)\n  morphis introspect <url> [--schema public] [--out config.yaml]\n                              generate a config draft from an existing Postgres\n  morphis migrate [config.yaml]        apply morphis schema migrations\n  morphis drift [config.yaml]          report config/database schema drift (exit 1 on drift)\n  morphis migration-draft [config.yaml] print migration SQL draft for review (never applied)\n  morphis quality [config.yaml]        run data-quality checks\n  morphis config-diff <old> <new> [--json] [--allow-loosening]\n                              report breaking/security API-surface changes (exit 1)\n  morphis doctor [config.yaml] [--json] [--offline] [--strict]\n                              read-only config/auth/limits/drift report (exit 1 on error)\n  morphis semantic export [config.yaml] | import-dbt <file>\n                              export semantic definitions / import dbt semantic layer"
         );
         return Ok(());
     }
@@ -187,7 +291,11 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("Loaded config with {} tables", config.tables.len());
 
-    let pool = db::connect(&config.database).await?;
+    // Fail closed before touching the DB: no-auth + non-loopback bind would
+    // trust forgeable identity headers from any direct client.
+    config.check_identity_header_posture()?;
+
+    let pool = db::connect(&config.database, config.limits.query_timeout_ms).await?;
 
     // Opt-in database semantic store: only read when the config names a
     // document. A missing row/table warns and startup continues with the
@@ -265,6 +373,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/graphql", get(graphql_handler).post(graphql_handler))
         .route("/playground", get(graphql_playground))
         .route("/health", get(health))
+        .route("/metrics", get(metrics_handler))
+        .layer(Extension(pool.clone()))
         .layer(cors)
         .layer(Extension(config.clone()))
         .layer(Extension(schema.clone()));
@@ -877,6 +987,27 @@ async fn health() -> &'static str {
     "ok"
 }
 
+/// Prometheus scrape endpoint. Not auth-exempt: operation counts and pool
+/// state are operational detail, so when app auth is enabled a scrape
+/// needs the same Bearer token as any other route (Prometheus
+/// `authorization` config), and when it is not, the H4 posture check
+/// already keeps identity-trusting binds on loopback or behind a proxy.
+async fn metrics_handler(
+    Extension(pool): Extension<sqlx::Pool<sqlx::Postgres>>,
+) -> ([(axum::http::HeaderName, &'static str); 1], String) {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        metrics::render(
+            pool.size(),
+            pool.num_idle(),
+            pool.options().get_max_connections(),
+        ),
+    )
+}
+
 /// Paths reachable without a token when app auth is enabled: liveness and
 /// the static playground page (it holds no data; its GraphQL calls still
 /// need a token). Everything else — /graphql, /mcp, /events, /approvals,
@@ -1011,6 +1142,7 @@ mod tests {
         assert!(is_auth_exempt("/health", false));
         assert!(is_auth_exempt("/playground", false));
         for path in [
+            "/metrics",
             "/graphql",
             "/mcp",
             "/events",

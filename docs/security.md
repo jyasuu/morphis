@@ -21,8 +21,13 @@ Two deployment shapes:
 2. **`auth:` disabled** — identity headers are trusted as sent. This is
    only safe behind the auth proxy / SSO (which validates the JWT and
    injects the headers) with Morphis not directly reachable. Exposed
-   directly, anyone can forge `X-Tenant-ID` / `X-User-ID` and bypass row
-   filters.
+   directly, anyone can forge `X-Tenant-ID` / `X-User-ID` / `X-Role: admin`
+   and bypass row filters. **Fail-closed startup:** with `auth:` disabled
+   and a non-loopback `server.host`, Morphis refuses to start unless you
+   explicitly set `security.allow_insecure_identity_headers: true` — do
+   that only when the auth proxy / SSO is the sole ingress and strips +
+   re-injects identity headers. Loopback binds (`127.0.0.1`, `::1`,
+   `localhost`) need no flag; other hostnames count as non-loopback.
 
 ## Read-only mode and CRUD switches
 
@@ -59,6 +64,13 @@ row_filters:
 Filters apply to queries, lists, mutations, relation resolvers, and
 search. Missing identity header **fails closed**: a table with row
 filters returns no rows; the only bypass is an explicit `admin` role.
+The filtered column may be typed (`int64`/`uuid`/`date`/...): the header
+value is cast to the column type (`$N::bigint`, `$N::uuid`), so
+`X-Tenant-ID: 042` matches tenant 42 and an upper-case UUID header
+matches its stored form. A header value that is not a valid literal for
+the column type also fails closed (no rows, no cast error). An
+`auto_set` column is optional in the create input even when `NOT NULL`,
+since the server populates it from the header.
 
 For RBAC-style permissions, the subquery variant matches rows against a
 permission table or view:
@@ -89,8 +101,12 @@ bypassed. Details and the Elasticsearch consistency model:
 - `limits:` — depth, complexity, estimated cost, query timeout, and
   bounded list/search sizes on every query.
 - `security.audit_log: true` — one structured event per operation
-  (subject, tool, operation, cost, rows, duration, outcome) to the log and,
-  after `morphis migrate`, to `morphis.audit_log`. Credentials and query
-  variables are never logged.
+  (masked identity fingerprint, tool, operation, root fields, cost, rows,
+  duration, outcome) to the log and, after `morphis migrate`, to
+  `morphis.audit_log`. User/tenant/subject ids are stable `sha256:`
+  fingerprints (the role stays readable); credentials, query text, and
+  variables are never logged, so inline literals cannot leak. Operations
+  at or past `limits.slow_query_ms` (default 1000, 0 disables) log at WARN
+  with `slow=true` even when `audit_log` is off.
 - Agent writes can require human approval with a dry-run diff:
   [Agent write approvals](approvals.md).

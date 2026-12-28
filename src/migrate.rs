@@ -75,27 +75,33 @@ pub async fn user_schema_version(pool: &Pool<Postgres>) -> Option<String> {
 /// Compare config against the live database schema. Returns human-readable
 /// drift findings (missing tables/columns, type mismatches). Read-only.
 pub async fn drift(pool: &Pool<Postgres>, config: &Config) -> anyhow::Result<Vec<String>> {
+    // All user schemas, keyed by qualified name: config tables may be
+    // schema-qualified (`vapcadm.mat_mara`), and restricting this to
+    // `public` reported every such table as missing.
     let rows = sqlx::query(
-        "SELECT table_name, column_name, data_type FROM information_schema.columns \
-         WHERE table_schema = 'public'",
+        "SELECT table_schema, table_name, column_name, data_type \
+         FROM information_schema.columns \
+         WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
     )
     .fetch_all(pool)
     .await?;
     let mut actual: std::collections::HashMap<String, std::collections::HashMap<String, String>> =
         Default::default();
     for row in rows {
-        actual
-            .entry(row.get::<String, _>("table_name"))
-            .or_default()
-            .insert(
-                row.get::<String, _>("column_name"),
-                row.get::<String, _>("data_type"),
-            );
+        let qualified = format!(
+            "{}.{}",
+            row.get::<String, _>("table_schema"),
+            row.get::<String, _>("table_name")
+        );
+        actual.entry(qualified).or_default().insert(
+            row.get::<String, _>("column_name"),
+            row.get::<String, _>("data_type"),
+        );
     }
 
     let mut findings = Vec::new();
     for (name, table) in &config.tables {
-        let Some(columns) = actual.get(&table.table) else {
+        let Some(columns) = lookup_actual(&actual, &table.table) else {
             findings.push(format!(
                 "{name}: table '{}' missing in database",
                 table.table
@@ -119,11 +125,35 @@ pub async fn drift(pool: &Pool<Postgres>, config: &Config) -> anyhow::Result<Vec
     Ok(findings)
 }
 
+/// Find a config table in the qualified-name map. Qualified config names
+/// (`vapcadm.mat_mara`) match exactly; unqualified names prefer `public`,
+/// then a unique match in any schema.
+fn lookup_actual<'a>(
+    actual: &'a std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    table: &str,
+) -> Option<&'a std::collections::HashMap<String, String>> {
+    if table.contains('.') {
+        return actual.get(table);
+    }
+    if let Some(columns) = actual.get(&format!("public.{table}")) {
+        return Some(columns);
+    }
+    let suffix = format!(".{table}");
+    let mut matches = actual.iter().filter(|(k, _)| k.ends_with(&suffix));
+    match (matches.next(), matches.next()) {
+        (Some((_, columns)), None) => Some(columns),
+        _ => None,
+    }
+}
+
 fn type_compatible(config_type: &ColumnType, pg_type: &str) -> bool {
     match config_type {
         ColumnType::Int => matches!(pg_type, "smallint" | "integer"),
         ColumnType::Int64 => matches!(pg_type, "bigint" | "integer"),
-        ColumnType::Float => matches!(pg_type, "real" | "double precision" | "numeric"),
+        // A float column over a numeric column is lossy, so drift must
+        // flag it instead of calling it compatible (H1).
+        ColumnType::Float => matches!(pg_type, "real" | "double precision"),
+        ColumnType::Numeric => pg_type == "numeric",
         ColumnType::Boolean => pg_type == "boolean",
         ColumnType::Uuid => pg_type == "uuid",
         ColumnType::Date => pg_type == "date",
@@ -140,6 +170,7 @@ fn pg_type(config_type: &ColumnType) -> &'static str {
         ColumnType::Int => "integer",
         ColumnType::Int64 => "bigint",
         ColumnType::Float => "double precision",
+        ColumnType::Numeric => "numeric",
         ColumnType::Boolean => "boolean",
         ColumnType::Uuid => "uuid",
         ColumnType::Date => "date",
@@ -239,6 +270,33 @@ mod tests {
         assert!(draft.contains("ADD COLUMN IF NOT EXISTS"));
         assert!(!draft.to_uppercase().contains("DROP"));
         assert!(!draft.to_uppercase().contains("DELETE"));
+    }
+
+    #[test]
+    fn drift_lookup_handles_schema_qualified_tables() {
+        // Regression: drift only scanned `public` and keyed by bare table
+        // name, so every `vapcadm.*` table was reported missing.
+        let mut actual: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, String>,
+        > = Default::default();
+        actual.insert(
+            "vapcadm.mat_mara".to_string(),
+            [("matnr".to_string(), "character varying".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        actual.insert(
+            "public.materials".to_string(),
+            [("id".to_string(), "integer".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        assert!(lookup_actual(&actual, "vapcadm.mat_mara").is_some());
+        assert!(lookup_actual(&actual, "mat_mara").is_some());
+        assert!(lookup_actual(&actual, "materials").is_some());
+        assert!(lookup_actual(&actual, "vapcadm.nope").is_none());
+        assert!(lookup_actual(&actual, "nope").is_none());
     }
 
     #[test]

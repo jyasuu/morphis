@@ -54,3 +54,27 @@ docker run -p 4000:4000 -v ./config.yaml:/app/config.yaml morphis
    on drift); `morphis migration-draft` prints reviewable DDL and never
    applies it.
 5. Health-check `GET /health`; it is exempt from `auth:`.
+
+## Metrics
+
+`GET /metrics` serves Prometheus text exposition (hand-written, no extra
+dependency), recorded at the guarded-execution seam shared by `/graphql`
+and the MCP tools:
+
+- `morphis_operations_total{tool,outcome}` — operations by entry point
+  (`graphql-http`, `mcp:graphql`, `mcp:<typed tool>`) and `ok`/`error`
+  (cost/timeout rejections count as errors).
+- `morphis_operation_duration_seconds{tool}` — histogram; use
+  `histogram_quantile(0.95, ...)` for latency percentiles.
+- `morphis_db_pool_connections{state}` and
+  `morphis_db_pool_max_connections` — pool gauges sampled at scrape time.
+- `morphis_start_time_seconds` — restart detection.
+
+No identity, table, or query text becomes a label, and distinct `tool`
+values are capped (overflow collapses to `tool="other"`). `/metrics` is
+**not** exempt from `auth:` — operation counts and pool state are
+operational detail — so when app auth is enabled, give Prometheus a
+Bearer token (`authorization: { credentials_file: ... }` in the scrape
+config). A ready-to-import Grafana dashboard is in
+[`grafana-dashboard.json`](grafana-dashboard.json) (operations/sec, error
+ratio, p50/p95/p99 latency, pool usage).

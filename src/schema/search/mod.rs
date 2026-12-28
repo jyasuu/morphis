@@ -8,7 +8,7 @@ mod contract;
 pub(crate) use operator::{
     build_search_filter_input, nested_filter_inputs, operator_inputs, query_operator_enum,
 };
-pub(crate) use row_filter::{apply_row_filters, is_admin};
+pub(crate) use row_filter::{apply_row_filters, is_admin, row_filter_clauses};
 
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -122,18 +122,15 @@ pub(crate) fn add_search_field(
                         .args
                         .get("cursor")
                         .and_then(|v| v.string().ok().map(String::from));
-                    let limit = ctx
-                        .args
-                        .get("limit")
-                        .and_then(|v| v.u64().ok())
-                        .unwrap_or(50)
-                        .min(limits.max_limit) as usize;
-                    let offset = ctx
-                        .args
-                        .get("offset")
-                        .and_then(|v| v.u64().ok())
-                        .map(|n| n as usize)
-                        .unwrap_or(0);
+                    let limit = limits
+                        .effective_limit_or(
+                            ctx.args.get("limit").and_then(|v| v.i64().ok()),
+                            50,
+                        )
+                        .map_err(async_graphql::Error::new)? as usize;
+                    let offset = limits
+                        .effective_offset(ctx.args.get("offset").and_then(|v| v.i64().ok()))
+                        .map_err(async_graphql::Error::new)? as usize;
                     if offset > 1000 && cursor.is_none() {
                         return Err(async_graphql::Error::new(
                             "offset beyond 1000 requires cursor pagination (PIT + search_after); pass next_cursor from the Page field",
@@ -280,7 +277,12 @@ async fn load_hit_documents(
     );
     let mut filter_params: Vec<String> = vec![String::new()];
     if let Some(identity) = identity {
-        apply_row_filters(&mut sql, &mut filter_params, identity, row_filters);
+        let columns = service
+            .tables
+            .get(&idx_cfg.graphql_type)
+            .map(|tc| tc.columns.as_slice())
+            .unwrap_or(&[]);
+        apply_row_filters(&mut sql, &mut filter_params, identity, row_filters, columns);
     }
     sql.push_str(") t");
     let filter_params: Vec<String> = filter_params.into_iter().skip(1).collect();
@@ -512,11 +514,17 @@ async fn search_pg(
     let mut where_clauses: Vec<String> = Vec::new();
 
     // Row-level security
+    let rls_columns = service
+        .tables
+        .get(&index_cfg.graphql_type)
+        .map(|tc| tc.columns.clone())
+        .unwrap_or_default();
     let rls_fragments = row_filter::apply_pg(
         &service.pool,
         &service.permission_cache,
         identity,
         row_filters,
+        &rls_columns,
         &mut params,
     )
     .await?;
@@ -560,13 +568,7 @@ async fn search_pg(
     let mut keyword_clause = String::new();
     if needs_keyword && !query_str.trim().is_empty() {
         let escaped = escape_pgroonga_query(query_str);
-        if query_operator == "AND" {
-            params.push(format!("\"{}\"", escaped));
-        } else {
-            let terms: Vec<&str> = escaped.split_whitespace().collect();
-            let or_query: Vec<String> = terms.iter().map(|t| format!("\"{}\"", t)).collect();
-            params.push(or_query.join(" OR "));
-        }
+        params.push(pgroonga_keyword_query(query_operator, &escaped));
         keyword_clause = format!("m.{search_col} &@~ ${}", params.len());
     }
 
@@ -653,6 +655,23 @@ async fn search_pg(
     Ok(hits)
 }
 
+/// Build the PGroonga `&@~` keyword query from already-escaped input.
+/// Quote each term separately: `"waterproof" "fabric"` is an implicit AND
+/// in PGroonga, while quoting the whole string (`"waterproof fabric"`) is
+/// a phrase query that matches nothing for multi-term input (verified
+/// against PGroonga 4.1).
+fn pgroonga_keyword_query(query_operator: &str, escaped: &str) -> String {
+    let terms: Vec<String> = escaped
+        .split_whitespace()
+        .map(|t| format!("\"{}\"", t))
+        .collect();
+    if query_operator == "AND" {
+        terms.join(" ")
+    } else {
+        terms.join(" OR ")
+    }
+}
+
 /// Escape special characters in user input before passing to PGroonga's
 /// `&@~` query syntax operator. This ensures Groonga query syntax special
 /// characters are treated as literal text.
@@ -702,11 +721,17 @@ async fn search_es(
         "ES search called"
     );
 
+    let rls_columns = service
+        .tables
+        .get(&index_cfg.graphql_type)
+        .map(|tc| tc.columns.clone())
+        .unwrap_or_default();
     let filter_clauses = row_filter::apply_es(
         &service.pool,
         &service.permission_cache,
         identity,
         row_filters,
+        &rls_columns,
     )
     .await?;
 
@@ -872,6 +897,21 @@ mod tests {
                 .unwrap_or_default(),
             allow_source_fallback: true,
         })
+    }
+
+    #[test]
+    fn pgroonga_and_quotes_each_term_not_the_whole_phrase() {
+        // Regression: AND used to emit `"waterproof fabric"` (phrase
+        // query), which matches nothing for multi-term input.
+        assert_eq!(
+            pgroonga_keyword_query("AND", "waterproof fabric"),
+            "\"waterproof\" \"fabric\""
+        );
+        assert_eq!(
+            pgroonga_keyword_query("OR", "waterproof fabric"),
+            "\"waterproof\" OR \"fabric\""
+        );
+        assert_eq!(pgroonga_keyword_query("AND", "防水"), "\"防水\"");
     }
 
     fn mat_nos(resp: &async_graphql::Response) -> Vec<String> {
@@ -1264,6 +1304,16 @@ mod tests {
         )
         .await;
         assert!(!deep.is_ok());
+
+        // Negative limit/offset are clean errors, not silently defaulted.
+        for q in [
+            "{ searchMaterials(limit: -1) { node { mat_no } } }",
+            "{ searchMaterials(offset: -1) { node { mat_no } } }",
+            "{ searchMaterials(offset: 99999, cursor: \"x\") { node { mat_no } } }",
+        ] {
+            let resp = run(&schema, q).await;
+            assert!(!resp.is_ok(), "{q} unexpectedly ok");
+        }
     }
 
     #[tokio::test]

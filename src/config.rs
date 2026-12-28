@@ -1,6 +1,41 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+/// Convert a JSON value to a YAML value for `serde_yaml` output.
+///
+/// serde_json's `arbitrary_precision` feature (H1, exact numeric) makes
+/// `Number` serialize through a private newtype that only serde_json
+/// itself recognizes; handing a `serde_json::Value` to serde_yaml emits
+/// numbers as maps (`{$serde_json::private::Number: '10'}`), producing
+/// config YAML that fails to load. Convert explicitly instead.
+pub(crate) fn json_to_yaml_value(value: &serde_json::Value) -> serde_yaml::Value {
+    use serde_json::Value as Json;
+    use serde_yaml::Value as Yaml;
+    match value {
+        Json::Null => Yaml::Null,
+        Json::Bool(b) => Yaml::Bool(*b),
+        Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Yaml::Number(i.into())
+            } else if let Some(u) = n.as_u64() {
+                Yaml::Number(u.into())
+            } else if let Some(f) = n.as_f64() {
+                Yaml::Number(f.into())
+            } else {
+                // Exact decimal beyond f64/i64: keep the literal text.
+                Yaml::String(n.to_string())
+            }
+        }
+        Json::String(s) => Yaml::String(s.clone()),
+        Json::Array(items) => Yaml::Sequence(items.iter().map(json_to_yaml_value).collect()),
+        Json::Object(map) => Yaml::Mapping(
+            map.iter()
+                .map(|(k, v)| (Yaml::String(k.clone()), json_to_yaml_value(v)))
+                .collect(),
+        ),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// Config format version. Current: 1. Missing = legacy (pre-versioning),
@@ -314,6 +349,15 @@ pub struct SecurityConfig {
     /// allow cross-origin browser calls.
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
+    /// Explicitly accept client-sent identity headers (`x-role`,
+    /// `x-tenant-id`, ...) as trusted when top-level `auth:` is disabled
+    /// and the server binds a non-loopback address. Only safe when a
+    /// trusted auth proxy / SSO is the sole ingress and strips + re-injects
+    /// those headers; otherwise anyone can forge `x-role: admin` and bypass
+    /// row filters. Without this flag such a config refuses to start
+    /// (fail-closed); loopback binds and JWT auth need no flag.
+    #[serde(default)]
+    pub allow_insecure_identity_headers: bool,
 }
 
 fn default_true() -> bool {
@@ -326,6 +370,7 @@ impl Default for SecurityConfig {
             read_only: false,
             audit_log: true,
             cors_allowed_origins: vec![],
+            allow_insecure_identity_headers: false,
         }
     }
 }
@@ -348,16 +393,44 @@ pub struct LimitsConfig {
     /// Hard ceiling for any caller-supplied `limit` (list and search).
     #[serde(default = "default_max_limit")]
     pub max_limit: u64,
-    /// Wall-clock ceiling for one operation; 0 disables the timeout.
+    /// Wall-clock ceiling for one operation, also applied server-side as
+    /// Postgres `statement_timeout` on pooled connections; 0 disables both.
     #[serde(default = "default_query_timeout_ms")]
     pub query_timeout_ms: u64,
     /// Estimated-cost ceiling (selected fields + list multipliers); 0 disables.
     #[serde(default = "default_max_cost")]
     pub max_cost: u64,
+    /// Hard ceiling on children returned per parent by a has_many relation
+    /// (belongs_to/has_one always cap at 1). Relations have no caller
+    /// `limit`, so without this one parent with a huge fan-out returns an
+    /// unbounded payload; excess children are truncated in PK order.
+    #[serde(default = "default_max_relation_children")]
+    pub max_relation_children: u64,
+    /// Hard ceiling on caller-supplied `offset` (list and search). Deep
+    /// offset paging forces Postgres/ES to scan and discard every skipped
+    /// row, so beyond this the request is rejected (not clamped — clamping
+    /// would silently return the wrong page). Narrow the filter instead,
+    /// or raise this if deep paging is really needed.
+    #[serde(default = "default_max_offset")]
+    pub max_offset: u64,
     /// Max over-fetch rounds when PG re-validation filters ES hits and the
     /// page needs backfilling from further ES cursor positions.
     #[serde(default = "default_max_overfetch_rounds")]
     pub max_overfetch_rounds: usize,
+    /// Slow-query threshold for the structured query log: an operation at
+    /// or past this many milliseconds is logged at WARN with `slow=true`
+    /// (even when `security.audit_log` is off); 0 disables slow warnings.
+    #[serde(default = "default_slow_query_ms")]
+    pub slow_query_ms: u64,
+    /// Hard ceiling on the serialized `data` payload of one operation.
+    /// Row/column caps bound counts, not bytes: one huge `text`/`jsonb`
+    /// value (or 1000 rows of them) otherwise returns unbounded. Over
+    /// the ceiling the whole response is replaced by an error — never
+    /// truncated, which would silently corrupt values. Introspection
+    /// (`__schema`/`__type`/`__typename` only) is exempt so a tight cap
+    /// cannot break the admin UI / MCP schema tool. 0 disables.
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: u64,
 }
 
 fn default_max_depth() -> usize {
@@ -384,6 +457,22 @@ fn default_max_cost() -> u64 {
     10_000
 }
 
+fn default_max_relation_children() -> u64 {
+    1000
+}
+
+fn default_max_offset() -> u64 {
+    10_000
+}
+
+fn default_slow_query_ms() -> u64 {
+    1000
+}
+
+fn default_max_response_bytes() -> u64 {
+    10 * 1024 * 1024
+}
+
 fn default_max_overfetch_rounds() -> usize {
     5
 }
@@ -397,7 +486,11 @@ impl Default for LimitsConfig {
             max_limit: default_max_limit(),
             query_timeout_ms: default_query_timeout_ms(),
             max_cost: default_max_cost(),
+            max_relation_children: default_max_relation_children(),
+            max_offset: default_max_offset(),
             max_overfetch_rounds: default_max_overfetch_rounds(),
+            slow_query_ms: default_slow_query_ms(),
+            max_response_bytes: default_max_response_bytes(),
         }
     }
 }
@@ -407,10 +500,32 @@ impl LimitsConfig {
     /// `limit`, so the default applies; anything above `max_limit` is clamped
     /// rather than rejected so existing clients degrade gracefully.
     pub fn effective_limit(&self, requested: Option<i64>) -> Result<u64, String> {
+        self.effective_limit_or(requested, self.default_limit)
+    }
+
+    /// Like [`Self::effective_limit`] but with a caller-chosen default for
+    /// when no `limit` was sent (search defaults to 50, lists to
+    /// `default_limit`); the ceiling and negative rejection are shared.
+    pub fn effective_limit_or(&self, requested: Option<i64>, default: u64) -> Result<u64, String> {
         match requested {
-            None => Ok(self.default_limit.min(self.max_limit)),
+            None => Ok(default.min(self.max_limit)),
             Some(n) if n < 0 => Err("limit must be non-negative".to_string()),
             Some(n) => Ok((n as u64).min(self.max_limit)),
+        }
+    }
+
+    /// Resolve the row offset for a request. Unlike `limit` this is
+    /// rejected rather than clamped past `max_offset`: clamping would
+    /// silently return a different page than the caller asked for.
+    pub fn effective_offset(&self, requested: Option<i64>) -> Result<u64, String> {
+        match requested {
+            None => Ok(0),
+            Some(n) if n < 0 => Err("offset must be non-negative".to_string()),
+            Some(n) if n as u64 > self.max_offset => Err(format!(
+                "offset {n} exceeds limits.max_offset ({}); deep offset paging scans every skipped row — narrow the filter or raise limits.max_offset",
+                self.max_offset
+            )),
+            Some(n) => Ok(n as u64),
         }
     }
 }
@@ -853,12 +968,15 @@ impl ColumnConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnType {
     Int,
     Int64,
     Float,
+    /// Postgres `numeric`: exact decimal, transported as a string
+    /// (GraphQL `Numeric` scalar), never through f64.
+    Numeric,
     Boolean,
     String,
     Text,
@@ -874,6 +992,7 @@ impl std::fmt::Display for ColumnType {
             ColumnType::Int => write!(f, "Int"),
             ColumnType::Int64 => write!(f, "Int64"),
             ColumnType::Float => write!(f, "Float"),
+            ColumnType::Numeric => write!(f, "Numeric"),
             ColumnType::Boolean => write!(f, "Boolean"),
             ColumnType::String => write!(f, "String"),
             ColumnType::Text => write!(f, "Text"),
@@ -882,6 +1001,140 @@ impl std::fmt::Display for ColumnType {
             ColumnType::Date => write!(f, "Date"),
             ColumnType::Json => write!(f, "JSON"),
         }
+    }
+}
+
+impl ColumnType {
+    /// Cast applied to a bound text parameter so it compares against (or is
+    /// assigned to) a column of this type. Every SQL parameter is bound as
+    /// text, and Postgres has no implicit `text -> int/uuid/date/...`
+    /// coercion, so an uncast comparison fails at runtime ("operator does
+    /// not exist: integer = text"). Widest type per family (`bigint`) so one
+    /// cast serves int4/int8 columns and still uses their btree indexes.
+    pub fn sql_cast(&self) -> &'static str {
+        match self {
+            ColumnType::Int | ColumnType::Int64 => "::bigint",
+            ColumnType::Float => "::double precision",
+            ColumnType::Numeric => "::numeric",
+            ColumnType::Boolean => "::boolean",
+            ColumnType::Uuid => "::uuid",
+            ColumnType::Date => "::date",
+            ColumnType::DateTime => "::timestamptz",
+            ColumnType::Json => "::jsonb",
+            ColumnType::String | ColumnType::Text => "",
+        }
+    }
+
+    /// Is `value` a literal Postgres would accept for this type via
+    /// [`Self::sql_cast`]? Identity-header values bound into row filters are
+    /// checked with this first: a malformed tenant id must deny all rows
+    /// (fail closed), not surface as a database cast error. Deliberately
+    /// narrower than Postgres input syntax for date/datetime (ISO forms
+    /// only) — anything else simply never matches.
+    pub fn is_valid_literal(&self, value: &str) -> bool {
+        match self {
+            ColumnType::Int | ColumnType::Int64 => value.parse::<i64>().is_ok(),
+            ColumnType::Float => value.parse::<f64>().is_ok(),
+            ColumnType::Numeric => validate_numeric(value).is_ok(),
+            ColumnType::Boolean => matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "false" | "t" | "f" | "yes" | "no" | "y" | "n" | "on" | "off" | "1" | "0"
+            ),
+            ColumnType::Uuid => uuid::Uuid::parse_str(value).is_ok(),
+            ColumnType::Date => chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok(),
+            ColumnType::DateTime => {
+                chrono::DateTime::parse_from_rfc3339(value).is_ok()
+                    || chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+                    || chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").is_ok()
+            }
+            ColumnType::Json => serde_json::from_str::<serde_json::Value>(value).is_ok(),
+            ColumnType::String | ColumnType::Text => true,
+        }
+    }
+
+    /// Canonical form for equality checks done outside SQL (create scope
+    /// check, approvals visibility): `042` vs `42`, an upper-case UUID vs
+    /// its stored lower-case form, `t` vs `true`, and two `date_time`
+    /// spellings of the same instant (`2026-01-01T20:00:00+08:00` vs
+    /// `2026-01-01T12:00:00Z`; a naive value is UTC, matching the pinned
+    /// session timezone) are the same value. `None` when the type has no
+    /// cheap canonical form (numeric/json keep exact-text comparison,
+    /// which only ever denies).
+    fn canonical_literal(&self, value: &str) -> Option<String> {
+        match self {
+            ColumnType::Int | ColumnType::Int64 => value.parse::<i64>().ok().map(|n| n.to_string()),
+            ColumnType::Float => value.parse::<f64>().ok().map(|n| n.to_string()),
+            ColumnType::Boolean => match value.to_ascii_lowercase().as_str() {
+                "true" | "t" | "yes" | "y" | "on" | "1" => Some("true".into()),
+                "false" | "f" | "no" | "n" | "off" | "0" => Some("false".into()),
+                _ => None,
+            },
+            ColumnType::Uuid => uuid::Uuid::parse_str(value).ok().map(|u| u.to_string()),
+            ColumnType::Date => chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .ok()
+                .map(|d| d.to_string()),
+            ColumnType::DateTime => {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(value) {
+                    Some(dt.with_timezone(&chrono::Utc).to_rfc3339())
+                } else {
+                    // Naive means UTC (session TimeZone is pinned to UTC).
+                    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+                        .iter()
+                        .find_map(|fmt| chrono::NaiveDateTime::parse_from_str(value, fmt).ok())
+                        .map(|dt| dt.and_utc().to_rfc3339())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Equality of two literals of this type, canonicalising where cheap.
+    pub fn literals_equal(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        match (self.canonical_literal(a), self.canonical_literal(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Validate a `numeric` literal in the exact-decimal form the API accepts:
+/// optional sign, digits with an optional fractional part, optional decimal
+/// exponent. Rejects `NaN`/`Infinity` and anything Postgres would need to
+/// guess at, so a bad value fails as a clean input error instead of a cast
+/// error from the database. The string itself is bound unchanged and cast
+/// `::numeric` in SQL, so no precision is lost here either.
+pub fn validate_numeric(s: &str) -> Result<(), String> {
+    let err = || format!("invalid numeric value: {s:?}");
+    let body = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (body, None),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    // ".5" and "5." are valid Postgres numeric literals; "." alone is not.
+    let mantissa_ok = match frac_part {
+        Some(frac) => {
+            (digits(int_part) || int_part.is_empty())
+                && (digits(frac) || frac.is_empty())
+                && !(int_part.is_empty() && frac.is_empty())
+        }
+        None => digits(int_part),
+    };
+    let exponent_ok = match exponent {
+        Some(e) => digits(e.strip_prefix(['-', '+']).unwrap_or(e)),
+        None => true,
+    };
+    if mantissa_ok && exponent_ok {
+        Ok(())
+    } else {
+        Err(err())
     }
 }
 
@@ -1020,13 +1273,144 @@ impl Config {
         );
         anyhow::ensure!(l.max_limit >= 1, "limits.max_limit must be at least 1");
         anyhow::ensure!(
+            l.max_relation_children >= 1,
+            "limits.max_relation_children must be at least 1"
+        );
+        anyhow::ensure!(
             l.default_limit <= l.max_limit,
             "limits.default_limit ({}) must not exceed limits.max_limit ({})",
             l.default_limit,
             l.max_limit
         );
         self.validate_webhooks()?;
-        self.validate_identifiers()
+        self.validate_identifiers()?;
+        self.validate_type_name_consistency()
+    }
+
+    /// GraphQL type names derive from the config key, never the physical
+    /// table name (which may be schema-qualified, e.g. `vapcadm.mat_mara`
+    /// under key `materials`): the object type is the key verbatim, inputs
+    /// are `{Key}FilterInput` / `{Key}WhereInput` / `Create{Key}Input` /
+    /// `Update{Key}Input` (key capitalized), search types are
+    /// `{key}SearchHit` / `{key}SearchPage`. There is deliberately no
+    /// compatibility alias for the old physical-name types. For that rule
+    /// to hold everywhere, every reference to a table by name (relation
+    /// target, search index `type`) must name an existing config key, and
+    /// no two derived type names may collide (e.g. keys `items` and
+    /// `Items` both derive `ItemsFilterInput`).
+    fn validate_type_name_consistency(&self) -> anyhow::Result<()> {
+        fn capitalize_first(s: &str) -> String {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+        let mut seen: std::collections::HashMap<String, String> = [
+            "Query",
+            "Mutation",
+            "String",
+            "Int",
+            "Float",
+            "Boolean",
+            "ID",
+            "BigInt",
+            "Numeric",
+            "OrderByInput",
+            "OrderDirection",
+            "OrderNulls",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), "built-in GraphQL type".to_string()))
+        .collect();
+        let mut claim = |type_name: String, owner: String| -> anyhow::Result<()> {
+            if let Some(prev) = seen.insert(type_name.clone(), owner.clone()) {
+                anyhow::bail!(
+                    "GraphQL type name '{type_name}' is derived by both {prev} and {owner}; \
+                     rename one config key so derived type names stay unique"
+                );
+            }
+            Ok(())
+        };
+        for (name, table) in &self.tables {
+            let caps = capitalize_first(name);
+            claim(name.clone(), format!("tables.{name}"))?;
+            for derived in [
+                format!("{caps}FilterInput"),
+                format!("{caps}WhereInput"),
+                format!("{caps}Aggregate"),
+                format!("{caps}AggregateGroup"),
+                format!("{caps}AggregateGroupKey"),
+                format!("{caps}ListPage"),
+                format!("Create{caps}Input"),
+                format!("Update{caps}Input"),
+            ] {
+                claim(derived, format!("tables.{name}"))?;
+            }
+            for rel in &table.relations {
+                anyhow::ensure!(
+                    self.tables.contains_key(&rel.table),
+                    "tables.{name}.relations.{}: target '{}' is not a config key; \
+                     relations name their target by config key (the GraphQL type \
+                     name), not by physical table name",
+                    rel.name,
+                    rel.table
+                );
+            }
+        }
+        for index in &self.search_indexes {
+            anyhow::ensure!(
+                self.tables.contains_key(&index.graphql_type),
+                "search_indexes.{}.type: '{}' is not a config key; the search \
+                 index type names its table by config key (the GraphQL type name)",
+                index.name,
+                index.graphql_type
+            );
+            claim(
+                format!("{}SearchHit", index.graphql_type),
+                format!("search_indexes.{}", index.name),
+            )?;
+            claim(
+                format!("{}SearchPage", index.graphql_type),
+                format!("search_indexes.{}", index.name),
+            )?;
+            claim(
+                format!("{}SearchFilter", capitalize_first(&index.index)),
+                format!("search_indexes.{}", index.name),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Fail-closed identity posture for server startup: with top-level
+    /// `auth:` disabled, identity headers are trusted as sent, so binding a
+    /// non-loopback address would let any direct client forge e.g.
+    /// `x-role: admin`. Refuse unless the operator explicitly opts in with
+    /// `security.allow_insecure_identity_headers: true` (trusted-proxy
+    /// deployments). Hostnames other than `localhost` count as non-loopback:
+    /// startup must not depend on DNS to decide safety. CLI commands that do
+    /// not serve HTTP do not call this.
+    pub fn check_identity_header_posture(&self) -> anyhow::Result<()> {
+        let auth_enabled = self.auth.as_ref().is_some_and(|a| a.enabled);
+        if auth_enabled || self.security.allow_insecure_identity_headers {
+            return Ok(());
+        }
+        let host = self.server.host.trim().trim_matches(['[', ']']);
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        anyhow::ensure!(
+            loopback,
+            "refusing to start: auth is disabled and server.host '{}' is not loopback, \
+             so any direct client could forge identity headers (e.g. x-role: admin) \
+             and bypass row filters. Enable top-level auth, bind a loopback address \
+             (127.0.0.1), or — only behind a trusted auth proxy/SSO that strips and \
+             re-injects identity headers and is the sole ingress — set \
+             security.allow_insecure_identity_headers: true",
+            self.server.host
+        );
+        Ok(())
     }
 
     /// Webhook guardrails are validated even when the feature is disabled,
@@ -1130,13 +1514,39 @@ impl Config {
             check_qualified(&format!("{ctx}.table"), &table.table)?;
             for col in &table.columns {
                 check_ident(&format!("{ctx}.columns"), &col.name)?;
+                // Reserved as boolean combinators in the `where` input;
+                // a column with one of these names would be unfilterable
+                // and shadow the combinator.
+                anyhow::ensure!(
+                    !matches!(col.name.as_str(), "_and" | "_or" | "_not"),
+                    "{ctx}.columns: '{}' is reserved for boolean `where` combinators; rename the column in config",
+                    col.name
+                );
             }
             for pk in &table.primary_key {
                 check_ident(&format!("{ctx}.primary_key"), pk)?;
             }
-            for rel in &table.relations {
+            for (i, rel) in table.relations.iter().enumerate() {
                 let rctx = format!("{ctx}.relations.{}", rel.name);
                 check_ident(&rctx, &rel.name)?;
+                // Relation names share the object type and the `where`
+                // input (H8) with column names and the boolean
+                // combinators; a collision would shadow one of them.
+                anyhow::ensure!(
+                    !matches!(rel.name.as_str(), "_and" | "_or" | "_not"),
+                    "{rctx}: '{}' is reserved for boolean `where` combinators; rename the relation in config",
+                    rel.name
+                );
+                anyhow::ensure!(
+                    !table.columns.iter().any(|c| c.name == rel.name),
+                    "{rctx}: relation name '{}' collides with a column of the same name",
+                    rel.name
+                );
+                anyhow::ensure!(
+                    !table.relations[..i].iter().any(|r| r.name == rel.name),
+                    "{rctx}: duplicate relation name '{}'",
+                    rel.name
+                );
                 check_ident(&format!("{rctx}.table"), &rel.table)?;
                 check_ident(&format!("{rctx}.local_field"), &rel.local_field)?;
                 check_ident(&format!("{rctx}.foreign_field"), &rel.foreign_field)?;
@@ -1318,6 +1728,7 @@ tables:
         assert_eq!(ColumnType::Int.to_string(), "Int");
         assert_eq!(ColumnType::Int64.to_string(), "Int64");
         assert_eq!(ColumnType::Float.to_string(), "Float");
+        assert_eq!(ColumnType::Numeric.to_string(), "Numeric");
         assert_eq!(ColumnType::Boolean.to_string(), "Boolean");
         assert_eq!(ColumnType::String.to_string(), "String");
         assert_eq!(ColumnType::Text.to_string(), "Text");
@@ -1325,6 +1736,39 @@ tables:
         assert_eq!(ColumnType::DateTime.to_string(), "DateTime");
         assert_eq!(ColumnType::Date.to_string(), "Date");
         assert_eq!(ColumnType::Json.to_string(), "JSON");
+    }
+
+    #[test]
+    fn numeric_validation_accepts_exact_decimals_and_rejects_the_rest() {
+        for ok in [
+            "0",
+            "-0.00",
+            "12345678901234567890.123456789",
+            ".5",
+            "5.",
+            "+42",
+            "1e10",
+            "-1.5E-3",
+        ] {
+            assert!(validate_numeric(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "1.2.3",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e",
+            "e5",
+            " 1",
+            "1 ",
+            "0x10",
+            "1,000",
+            "--1",
+        ] {
+            assert!(validate_numeric(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1448,6 +1892,38 @@ tables: {}
 "#;
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         assert!(config.tables.is_empty());
+    }
+
+    #[test]
+    fn typed_literal_validation_and_equality() {
+        assert!(ColumnType::Int64.is_valid_literal("42"));
+        assert!(!ColumnType::Int64.is_valid_literal("42x"));
+        assert!(!ColumnType::Uuid.is_valid_literal("not-a-uuid"));
+        assert!(ColumnType::Date.is_valid_literal("2026-12-27"));
+        assert!(!ColumnType::Date.is_valid_literal("2026-02-30"));
+        assert!(ColumnType::Boolean.is_valid_literal("t"));
+        assert!(!ColumnType::Boolean.is_valid_literal("maybe"));
+        assert!(ColumnType::Int64.literals_equal("042", "42"));
+        assert!(ColumnType::Uuid.literals_equal(
+            "123E4567-E89B-12D3-A456-426614174000",
+            "123e4567-e89b-12d3-a456-426614174000"
+        ));
+        assert!(ColumnType::Boolean.literals_equal("t", "true"));
+        assert!(!ColumnType::Int64.literals_equal("42", "43"));
+        // Same instant, different spellings; naive is UTC.
+        assert!(
+            ColumnType::DateTime
+                .literals_equal("2026-01-01T20:00:00+08:00", "2026-01-01T12:00:00Z")
+        );
+        assert!(
+            ColumnType::DateTime.literals_equal("2026-01-01T12:00:00", "2026-01-01 12:00:00+00:00")
+        );
+        assert!(
+            !ColumnType::DateTime
+                .literals_equal("2026-01-01T12:00:00+08:00", "2026-01-01T12:00:00Z")
+        );
+        // No cheap canonical form: exact text only (denies, never widens).
+        assert!(!ColumnType::Numeric.literals_equal("1.50", "1.5"));
     }
 
     #[test]
@@ -1635,7 +2111,97 @@ tables: {}
         assert_eq!(cfg.limits.max_depth, 10);
         assert_eq!(cfg.limits.default_limit, 100);
         assert_eq!(cfg.limits.max_limit, 1000);
+        assert_eq!(cfg.limits.max_offset, 10_000);
+        assert_eq!(cfg.limits.slow_query_ms, 1000);
+        assert_eq!(cfg.limits.max_response_bytes, 10 * 1024 * 1024);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn boolean_combinator_column_names_are_reserved() {
+        for reserved in ["_and", "_or", "_not"] {
+            let yaml = format!(
+                r#"
+database:
+  url: "postgres://localhost/test"
+server: {{}}
+tables:
+  t:
+    table: t
+    primary_key: [id]
+    columns:
+      - name: id
+        type: int
+      - name: {reserved}
+        type: string
+"#
+            );
+            let cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("reserved"), "{reserved}: {err}");
+        }
+    }
+
+    #[test]
+    fn relation_names_must_not_shadow_columns_or_combinators() {
+        // H8: relation names share the `where` input with columns and
+        // `_and`/`_or`/`_not`; collisions are config errors, not
+        // silently shadowed filters.
+        for (rel_name, needle) in [("label", "collides"), ("_or", "reserved")] {
+            let yaml = format!(
+                r#"
+database:
+  url: "postgres://localhost/test"
+server: {{}}
+tables:
+  parents:
+    table: parents
+    primary_key: [id]
+    columns:
+      - {{name: id, type: int64}}
+      - {{name: label, type: string}}
+    relations:
+      - name: {rel_name}
+        type: has_many
+        table: children
+        local_field: id
+        foreign_field: parent_id
+  children:
+    table: children
+    primary_key: [id]
+    columns:
+      - {{name: id, type: int64}}
+      - {{name: parent_id, type: int64}}
+"#
+            );
+            let cfg: Config = serde_yaml::from_str(&yaml).unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains(needle), "{rel_name}: {err}");
+        }
+        // Duplicate relation names likewise.
+        let yaml = r#"
+database:
+  url: "postgres://localhost/test"
+server: {}
+tables:
+  parents:
+    table: parents
+    primary_key: [id]
+    columns:
+      - {name: id, type: int64}
+    relations:
+      - {name: kids, type: has_many, table: children, local_field: id, foreign_field: parent_id}
+      - {name: kids, type: has_many, table: children, local_field: id, foreign_field: parent_id}
+  children:
+    table: children
+    primary_key: [id]
+    columns:
+      - {name: id, type: int64}
+      - {name: parent_id, type: int64}
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("duplicate"), "{err}");
     }
 
     #[test]
@@ -1678,6 +2244,19 @@ limits:
         assert_eq!(l.effective_limit(Some(200)), Ok(200));
         assert_eq!(l.effective_limit(Some(1_000_000)), Ok(1000));
         assert!(l.effective_limit(Some(-1)).is_err());
+        assert_eq!(l.effective_limit_or(None, 50), Ok(50));
+        assert!(l.effective_limit_or(Some(-1), 50).is_err());
+    }
+
+    #[test]
+    fn effective_offset_defaults_rejects_negative_and_deep() {
+        let l = LimitsConfig::default();
+        assert_eq!(l.effective_offset(None), Ok(0));
+        assert_eq!(l.effective_offset(Some(0)), Ok(0));
+        assert_eq!(l.effective_offset(Some(10_000)), Ok(10_000));
+        assert!(l.effective_offset(Some(-1)).is_err());
+        let err = l.effective_offset(Some(10_001)).unwrap_err();
+        assert!(err.contains("max_offset"), "{err}");
     }
 
     #[test]
@@ -1755,6 +2334,44 @@ search_indexes:
     }
 
     #[test]
+    fn type_names_derive_from_config_key_not_physical_table() {
+        // Key `materials` over physical `vapcadm.mat_mara` is the canonical
+        // case: GraphQL type is `materials`, inputs `MaterialsFilterInput`
+        // etc. No compatibility alias for the physical name exists.
+        let cfg = config_with_table(
+            "  materials:\n    table: vapcadm.mat_mara\n    primary_key: [id]\n    columns: [{name: id, type: int}]\n    relations:\n      - name: sizes\n        type: has_many\n        table: sizes\n        local_field: id\n        foreign_field: material_id\n  sizes:\n    table: vapcadm.mat_size\n    primary_key: [id]\n    columns: [{name: id, type: int}]",
+        )
+        .unwrap();
+        assert_eq!(cfg.tables["materials"].table, "vapcadm.mat_mara");
+        // Relation target named by physical table instead of config key.
+        let err = config_with_table(
+            "  materials:\n    table: vapcadm.mat_mara\n    primary_key: [id]\n    columns: [{name: id, type: int}]\n    relations:\n      - name: sizes\n        type: has_many\n        table: mat_size\n        local_field: id\n        foreign_field: material_id\n  sizes:\n    table: vapcadm.mat_size\n    primary_key: [id]\n    columns: [{name: id, type: int}]",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not a config key"), "{err}");
+        // Search index type named by physical table instead of config key.
+        let err = Config::from_yaml_str(
+            "database: { url: \"postgres://localhost/test\" }\nserver: {}\ntables:\n  materials:\n    table: vapcadm.mat_mara\n    primary_key: [id]\n    columns: [{name: id, type: int}]\nsearch_indexes:\n  - name: materials_search\n    index: materials\n    type: mat_mara\n    searchable_fields: [id]\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not a config key"), "{err}");
+        // Keys differing only in first-letter case derive colliding inputs.
+        let err = config_with_table(
+            "  items:\n    table: items\n    primary_key: [id]\n    columns: [{name: id, type: int}]\n  Items:\n    table: items2\n    primary_key: [id]\n    columns: [{name: id, type: int}]",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ItemsFilterInput"), "{err}");
+        // Key colliding with a built-in type.
+        assert!(config_with_table(
+            "  Query:\n    table: queries\n    primary_key: [id]\n    columns: [{name: id, type: int}]",
+        )
+        .is_err());
+    }
+
+    #[test]
     fn webhooks_defaults_and_static_subscription_validation() {
         let base = r#"
 database: { url: "postgres://localhost/test" }
@@ -1793,6 +2410,41 @@ tables:
     }
 
     #[test]
+    fn identity_header_posture_fails_closed() {
+        let mk = |host: &str, extra: &str| {
+            Config::from_yaml_str(&format!(
+                "database:\n  url: 'postgres://localhost/test'\n\
+                 server: {{ host: '{host}' }}\ntables: {{}}\n{extra}"
+            ))
+            .unwrap()
+        };
+        // Non-loopback + no auth: forged x-role would be trusted.
+        let err = mk("0.0.0.0", "")
+            .check_identity_header_posture()
+            .unwrap_err();
+        assert!(err.to_string().contains("x-role: admin"), "{err}");
+        // Hostnames are not assumed loopback.
+        assert!(
+            mk("morphis.internal", "")
+                .check_identity_header_posture()
+                .is_err()
+        );
+        // Loopback binds, explicit opt-in, and JWT auth all pass.
+        for host in ["127.0.0.1", "::1", "localhost"] {
+            mk(host, "").check_identity_header_posture().unwrap();
+        }
+        mk(
+            "0.0.0.0",
+            "security: { allow_insecure_identity_headers: true }\n",
+        )
+        .check_identity_header_posture()
+        .unwrap();
+        mk("0.0.0.0", "auth: { enabled: true }\n")
+            .check_identity_header_posture()
+            .unwrap();
+    }
+
+    #[test]
     fn bundled_configs_still_load() {
         for path in [
             "config.yaml",
@@ -1800,7 +2452,9 @@ tables:
             "config.docker.yaml",
             "templates/materials/config.yaml",
         ] {
-            Config::from_file(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let cfg = Config::from_file(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            cfg.check_identity_header_posture()
+                .unwrap_or_else(|e| panic!("{path} posture: {e}"));
         }
     }
 }

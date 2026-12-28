@@ -667,6 +667,9 @@ impl MorphisMCPServer {
                             "integer"
                         }
                         crate::config::ColumnType::Float => "number",
+                        // Exact decimal: transported as a string so JSON
+                        // number parsing cannot round it (H1).
+                        crate::config::ColumnType::Numeric => "string",
                         crate::config::ColumnType::Boolean => "boolean",
                         _ => "string",
                     };

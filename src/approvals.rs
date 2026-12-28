@@ -12,9 +12,7 @@ use std::hash::{Hash, Hasher};
 use serde::Serialize;
 use sqlx::{Pool, Postgres, Row};
 
-use crate::config::{
-    ColumnType, Config, MaskMode, RowFilterConfig, TableConfig, quote_ident as ident,
-};
+use crate::config::{Config, MaskMode, RowFilterConfig, TableConfig, quote_ident as ident};
 use crate::schema::Identity;
 use crate::schema::search::{apply_row_filters, is_admin};
 
@@ -92,7 +90,13 @@ async fn fetch_row(
         ident(&cfg.table),
         clauses.join(" AND ")
     );
-    apply_row_filters(&mut sql, &mut params, identity, &cfg.row_filters);
+    apply_row_filters(
+        &mut sql,
+        &mut params,
+        identity,
+        &cfg.row_filters,
+        &cfg.columns,
+    );
     sql.push_str(" LIMIT 1) t");
     // Native RLS: run inside an identity transaction so policies apply
     // exactly as they do for GraphQL resolvers.
@@ -111,19 +115,6 @@ async fn fetch_row(
     match fetched {
         Some(row) => Ok(Some(serde_json::from_str(&row.get::<String, _>(0))?)),
         None => Ok(None),
-    }
-}
-
-fn sql_cast(col_type: &ColumnType) -> &'static str {
-    match col_type {
-        ColumnType::Int | ColumnType::Int64 => "::bigint",
-        ColumnType::Float => "::double precision",
-        ColumnType::Boolean => "::boolean",
-        ColumnType::Uuid => "::uuid",
-        ColumnType::Date => "::date",
-        ColumnType::DateTime => "::timestamptz",
-        ColumnType::Json => "::jsonb",
-        ColumnType::String | ColumnType::Text => "",
     }
 }
 
@@ -157,7 +148,13 @@ pub(crate) async fn row_visible_to(
                         serde_json::Value::Null => None,
                         other => Some(other.to_string()),
                     });
-                    if actual.as_deref() != Some(expected) {
+                    let in_scope = actual.as_deref().is_some_and(|actual| {
+                        match cfg.columns.iter().find(|c| &c.name == column) {
+                            Some(col) => col.col_type.literals_equal(actual, expected),
+                            None => actual == expected,
+                        }
+                    });
+                    if !in_scope {
                         return Ok(false);
                     }
                 }
@@ -175,7 +172,7 @@ pub(crate) async fn row_visible_to(
                     return Ok(false);
                 };
                 {
-                    let mut clauses = vec![format!("{} = $1", ident(user_column))];
+                    let mut clauses = vec![format!("{}::text = $1", ident(user_column))];
                     let mut params = vec![user.to_string()];
                     for (col, mcol) in columns.iter().zip(match_columns.iter()) {
                         let Some(value) = row.get(col).filter(|v| !v.is_null()) else {
@@ -237,14 +234,35 @@ fn enforce_column_filters(
                         "missing identity header '{from_header}' required by row filter on '{column}'"
                     )
                 })?;
+            let col_type = cfg
+                .columns
+                .iter()
+                .find(|c| &c.name == column)
+                .map(|c| &c.col_type);
+            if let Some(col_type) = col_type {
+                anyhow::ensure!(
+                    col_type.is_valid_literal(expected),
+                    "identity header '{from_header}' value is not a valid {col_type} \
+                     for row-filter column '{column}'"
+                );
+            }
             match obj.get(column) {
                 Some(value) => {
+                    // Typed columns arrive as JSON numbers/bools, not only
+                    // strings: an int tenant_id proposed as 42 is in scope
+                    // for header "42" (and "042").
                     let actual = match value {
-                        serde_json::Value::String(s) => Some(s.as_str()),
+                        serde_json::Value::String(s) => Some(s.clone()),
+                        serde_json::Value::Number(n) => Some(n.to_string()),
+                        serde_json::Value::Bool(b) => Some(b.to_string()),
                         _ => None,
                     };
+                    let in_scope = actual.as_deref().is_some_and(|actual| match col_type {
+                        Some(col_type) => col_type.literals_equal(actual, expected),
+                        None => actual == expected,
+                    });
                     anyhow::ensure!(
-                        actual == Some(expected),
+                        in_scope,
                         "column '{column}' is scoped by row filter to '{expected}'; \
                          proposals cannot set it to another value"
                     );
@@ -293,7 +311,7 @@ fn write_sql(
         cfg.columns
             .iter()
             .find(|c| c.name == col)
-            .map(|c| sql_cast(&c.col_type))
+            .map(|c| c.col_type.sql_cast())
             .unwrap_or("")
     };
     match operation {

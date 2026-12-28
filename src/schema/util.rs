@@ -7,15 +7,11 @@ pub(crate) fn json_to_gql(v: serde_json::Value) -> Value {
     match v {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(b) => Value::Boolean(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                async_graphql::Number::from_f64(f).map_or(Value::Null, Value::Number)
-            } else {
-                Value::Null
-            }
-        }
+        // Pass the number through untouched: serde_json is built with
+        // arbitrary_precision, so `n` still holds the exact decimal text
+        // Postgres emitted (numeric, int8). Converting via as_f64 here is
+        // what used to silently round money/IDs (H1).
+        serde_json::Value::Number(n) => Value::Number(n),
         serde_json::Value::String(s) => Value::String(s),
         serde_json::Value::Array(arr) => Value::List(arr.into_iter().map(json_to_gql).collect()),
         serde_json::Value::Object(obj) => {

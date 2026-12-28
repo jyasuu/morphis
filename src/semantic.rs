@@ -66,7 +66,13 @@ impl SemanticDoc {
     }
 
     pub fn to_yaml(&self) -> anyhow::Result<String> {
-        Ok(serde_yaml::to_string(self)?)
+        // Via JSON + explicit conversion: common-query params hold
+        // serde_json::Value, whose numbers serde_yaml would otherwise
+        // emit as maps under arbitrary_precision (see config helper).
+        let json = serde_json::to_value(self)?;
+        Ok(serde_yaml::to_string(&crate::config::json_to_yaml_value(
+            &json,
+        ))?)
     }
 }
 

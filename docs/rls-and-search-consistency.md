@@ -55,11 +55,16 @@ re-validation and pagination correctness at the cursor.
 
 ## Consistency windows (read this)
 - **ES documents must carry permission fields** (`tenant_id`, and any column
-  used by subquery row filters) with a `keyword` sub-field — the default
-  dynamic mapping (`text` + `.keyword`) works, a bare `keyword` mapping does
-  not. Permission term queries address `<field>.keyword`; on the analysed
-  text field a value like `tenant-a` never matches (verified on ES 8.17),
-  which silently returns zero rows for every tenant.
+  used by subquery row filters). For string/uuid columns the field needs a
+  `keyword` sub-field — the default dynamic mapping (`text` + `.keyword`)
+  works, a bare `keyword` mapping does not; permission term queries address
+  `<field>.keyword`, because on the analysed text field a value like
+  `tenant-a` never matches (verified on ES 8.17), which silently returns
+  zero rows for every tenant. Typed columns (int/int64/float/numeric/
+  boolean/date/date_time, per the table config) are addressed as typed
+  terms on the bare field, matching their ES typed mapping; a malformed
+  identity value for a typed column matches nothing (fail closed, same as
+  the PostgreSQL path).
 - **Sync delay**: permission or tenant changes take effect in ES only after
   re-indexing (trigger/NOTIFY pipeline). Until then, the PG re-validation
   above is the safety net: stale ES hits are dropped, but newly-granted

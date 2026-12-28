@@ -58,4 +58,6 @@ docker compose -f docker-compose.demo.yml up --build
 
 With top-level `auth:` disabled, identity headers are trusted as sent —
 that mode is only safe behind an auth proxy / SSO with Morphis not directly
-reachable. Read [Security & permissions](security.md) first.
+reachable; startup refuses that shape unless
+`security.allow_insecure_identity_headers: true` is set explicitly.
+Read [Security & permissions](security.md) first.

@@ -30,8 +30,24 @@ surface is first-class rather than an add-on, semantic metadata (prompts,
 examples) is part of the config, and agent-specific controls — read-only
 schema generation, column masking, cost/timeout guardrails, write
 approvals with dry-run diffs, per-operation audit — are built in. Morphis
-is a single self-hosted binary with a much smaller feature set overall
-(no subscriptions, no multi-database federation).
+is a single self-hosted binary with a much smaller feature set overall.
+The query surface covers the agent-relevant subset — boolean filter
+trees (`_and`/`_or`/`_not`), relation conditions, aggregates with
+`group_by`, `distinct_on`, keyset cursor pagination, structured
+`order_by`, exact `numeric` handling — under cost, row, offset, and
+response-size limits, with Prometheus `/metrics`, a `doctor` posture
+report, and a `config-diff` CI gate for metadata changes.
+
+Some Hasura capabilities are deliberate non-goals, not roadmap gaps:
+no GraphQL subscriptions (signed webhooks/event triggers push changes
+to agents, which are request/response consumers), no persisted-query
+allowlist (agent queries are generated ad hoc; cost limits, auth, row
+filters, and masking are the guardrails), no remote-schema federation
+or multi-database support (PostgreSQL only; compose across services at
+the agent layer so each service keeps its own permission boundary), and
+no metadata console UI (the config file in version control plus
+`config-diff`/`doctor`/`drift` covers the checking surface; the
+approvals UI handles the decisions a human must see).
 
 ## PostGraphile
 

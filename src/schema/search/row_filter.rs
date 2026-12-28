@@ -7,7 +7,7 @@ use serde_json::Value;
 use sqlx::{Pool, Postgres};
 use tokio::sync::Mutex;
 
-use crate::config::{RowFilterConfig, quote_ident};
+use crate::config::{ColumnConfig, ColumnType, RowFilterConfig, quote_ident};
 
 fn join_quoted(names: &[String]) -> String {
     names
@@ -17,6 +17,115 @@ fn join_quoted(names: &[String]) -> String {
         .join(", ")
 }
 use crate::schema::{Identity, db};
+
+/// Declared type of a row-filter column, when the table config lists it.
+/// A filter column absent from `columns` (physical column not exposed in
+/// the API) has unknown type: compare its text form instead of binding an
+/// uncast text parameter, which Postgres rejects for non-text columns.
+fn column_type<'a>(columns: &'a [ColumnConfig], name: &str) -> Option<&'a ColumnType> {
+    columns.iter().find(|c| c.name == name).map(|c| &c.col_type)
+}
+
+/// SQL fragment comparing `expr` (already quoted, optionally table-qualified
+/// via `prefix`) to the next bound parameter for identity value `val`, or
+/// `None` when `val` is not a valid literal for the column type — the
+/// caller then emits `1 = 0`: a malformed identity denies all rows instead
+/// of erroring the query (fail closed, H2).
+fn typed_equality(
+    expr: &str,
+    columns: &[ColumnConfig],
+    column: &str,
+    val: &str,
+    param_no: usize,
+) -> Option<String> {
+    match column_type(columns, column) {
+        Some(col_type) => {
+            if !col_type.is_valid_literal(val) {
+                return None;
+            }
+            Some(format!("{expr} = ${param_no}{}", col_type.sql_cast()))
+        }
+        None => Some(format!("{expr}::text = ${param_no}")),
+    }
+}
+
+/// ES term clause for a row-filter column. ES maps typed columns to typed
+/// fields (long/double/boolean/date) with no `.keyword` sub-field, so the
+/// string convention (`{column}.keyword` + string value) silently matched
+/// nothing for an int/uuid tenant — fail-closed but broken, and inconsistent
+/// with the PG compiler. Typed columns now emit a typed term on the bare
+/// field; string/text/uuid (synced as text+keyword) and undeclared columns
+/// keep the keyword form. `None` = malformed identity value: caller emits
+/// the impossible clause (fail closed, same as PG).
+fn es_term_clause(columns: &[ColumnConfig], column: &str, val: &str) -> Option<Value> {
+    let term = |field: String, value: Value| Some(serde_json::json!({ "term": { field: value } }));
+    match column_type(columns, column) {
+        Some(col_type) => {
+            if !col_type.is_valid_literal(val) {
+                return None;
+            }
+            match col_type {
+                ColumnType::Int | ColumnType::Int64 => {
+                    term(column.into(), serde_json::json!(val.parse::<i64>().ok()?))
+                }
+                ColumnType::Float => {
+                    let n = val.parse::<f64>().ok().filter(|n| n.is_finite())?;
+                    term(column.into(), serde_json::json!(n))
+                }
+                ColumnType::Numeric => {
+                    // ES has no exact-decimal term; the value is sent as a
+                    // JSON number (arbitrary_precision keeps the literal),
+                    // matching how numeric is indexed. PG re-validation of
+                    // hits remains the exact check.
+                    let n: serde_json::Number = val.parse().ok()?;
+                    term(column.into(), Value::Number(n))
+                }
+                ColumnType::Boolean => {
+                    let b = matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "true" | "t" | "yes" | "y" | "on" | "1"
+                    );
+                    term(column.into(), serde_json::json!(b))
+                }
+                ColumnType::Date | ColumnType::DateTime => {
+                    term(column.into(), serde_json::json!(val))
+                }
+                ColumnType::Uuid => term(
+                    format!("{column}.keyword"),
+                    serde_json::json!(val.to_ascii_lowercase()),
+                ),
+                ColumnType::String | ColumnType::Text => {
+                    term(format!("{column}.keyword"), serde_json::json!(val))
+                }
+                // A row filter over a json column has no exact ES term
+                // form; deny rather than approximate.
+                ColumnType::Json => None,
+            }
+        }
+        None => term(format!("{column}.keyword"), serde_json::json!(val)),
+    }
+}
+
+/// ES term clause for a subquery permission value (already JSON-typed from
+/// PG). Strings address the keyword sub-field; numbers/booleans address the
+/// bare typed field (they have no `.keyword`). A declared typed column
+/// reuses `es_term_clause` so both paths agree.
+fn es_value_clause(columns: &[ColumnConfig], column: &str, v: &Value) -> Option<Value> {
+    if column_type(columns, column).is_some() {
+        let scalar = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return None,
+        };
+        return es_term_clause(columns, column, &scalar);
+    }
+    match v {
+        Value::String(_) => Some(serde_json::json!({ "term": { format!("{column}.keyword"): v } })),
+        Value::Number(_) | Value::Bool(_) => Some(serde_json::json!({ "term": { column: v } })),
+        _ => None,
+    }
+}
 
 /// Cached result of a subquery row filter, keyed by source table, user column
 /// and identity value. Stored behind an `Arc` so a cache hit is a cheap
@@ -84,31 +193,48 @@ fn cache_key(from_source: &str, user_column: &str, match_columns: &[String], val
     )
 }
 
-/// SQL compiler: appends `WHERE`/`AND` clauses and bound params for PG resolvers.
-pub(crate) fn apply_row_filters(
-    sql: &mut String,
-    params: &mut Vec<String>,
+/// Compile row filters to bare clauses (no `WHERE`/`AND` prefix) plus
+/// their bound params, numbered from `first_param`. `qualifier` prefixes
+/// the filtered columns with a table alias — required inside a relation
+/// `EXISTS` subquery (H8), where an unqualified `tenant_id` could bind to
+/// the outer query's column of the same name. Fail-closed throughout: a
+/// configured filter with a missing/malformed identity value compiles to
+/// `1 = 0`, never to no clause. Only an explicit admin identity yields
+/// no clauses.
+pub(crate) fn row_filter_clauses(
     identity: &Identity,
     row_filters: &[RowFilterConfig],
-) {
+    columns: &[ColumnConfig],
+    qualifier: Option<&str>,
+    first_param: usize,
+) -> (Vec<String>, Vec<String>) {
     if is_admin(identity) {
-        return;
+        return (Vec::new(), Vec::new());
     }
-    let mut started = !params.is_empty() || sql.to_uppercase().contains(" WHERE ");
+    let qualify = |name: &str| match qualifier {
+        Some(alias) => format!("{}.{}", quote_ident(alias), quote_ident(name)),
+        None => quote_ident(name),
+    };
+    let mut clauses = Vec::new();
+    let mut params: Vec<String> = Vec::new();
     for rf in row_filters {
-        let prefix = if started { " AND " } else { " WHERE " };
         let Some(val) = identity
             .header_value(rf.header_name())
             .filter(|v| !v.is_empty())
         else {
-            // Fail closed: filter configured but identity header missing.
-            sql.push_str(&format!("{prefix}1 = 0"));
-            started = true;
+            clauses.push("1 = 0".to_string());
             continue;
         };
+        let param_no = first_param + params.len();
         let clause = match rf {
             RowFilterConfig::ColumnFilter { column, .. } => {
-                format!("{prefix}{} = ${}", quote_ident(column), params.len() + 1)
+                match typed_equality(&qualify(column), columns, column, val, param_no) {
+                    Some(eq) => eq,
+                    None => {
+                        clauses.push("1 = 0".to_string());
+                        continue;
+                    }
+                }
             }
             RowFilterConfig::SubqueryFilter {
                 columns,
@@ -118,24 +244,43 @@ pub(crate) fn apply_row_filters(
                 ..
             } => {
                 if columns.len() != match_columns.len() || columns.is_empty() {
-                    sql.push_str(&format!("{prefix}1 = 0"));
-                    started = true;
+                    clauses.push("1 = 0".to_string());
                     continue;
                 }
+                let qualified: Vec<String> = columns.iter().map(|c| qualify(c)).collect();
                 format!(
-                    "{prefix}({}) IN (SELECT {} FROM {} WHERE {} = ${})",
-                    join_quoted(columns),
+                    "({}) IN (SELECT {} FROM {} WHERE {}::text = ${})",
+                    qualified.join(", "),
                     join_quoted(match_columns),
                     quote_ident(from_source),
                     quote_ident(user_column),
-                    params.len() + 1,
+                    param_no,
                 )
             }
         };
-        sql.push_str(&clause);
+        clauses.push(clause);
         params.push(val.to_string());
+    }
+    (clauses, params)
+}
+
+/// SQL compiler: appends `WHERE`/`AND` clauses and bound params for PG resolvers.
+pub(crate) fn apply_row_filters(
+    sql: &mut String,
+    params: &mut Vec<String>,
+    identity: &Identity,
+    row_filters: &[RowFilterConfig],
+    columns: &[ColumnConfig],
+) {
+    let (clauses, clause_params) =
+        row_filter_clauses(identity, row_filters, columns, None, params.len() + 1);
+    let mut started = !params.is_empty() || sql.to_uppercase().contains(" WHERE ");
+    for clause in clauses {
+        sql.push_str(if started { " AND " } else { " WHERE " });
+        sql.push_str(&clause);
         started = true;
     }
+    params.extend(clause_params);
 }
 
 /// ES compiler: resolves the same row filters into ES bool clauses. Subquery
@@ -145,6 +290,7 @@ pub(crate) async fn apply_es(
     permission_cache: &Arc<Mutex<PermissionCache>>,
     identity: Option<&Identity>,
     row_filters: &[RowFilterConfig],
+    table_columns: &[ColumnConfig],
 ) -> Result<Vec<Value>, Error> {
     if row_filters.is_empty() {
         return Ok(Vec::new());
@@ -168,13 +314,13 @@ pub(crate) async fn apply_es(
         };
         match rf {
             RowFilterConfig::ColumnFilter { column, .. } => {
-                // Term queries must address the keyword sub-field: on the
-                // analysed text field a value like "tenant-a" never matches
-                // (verified against real ES 8.17 dynamic mapping). Same
-                // convention as the operator filter compiler.
-                clauses.push(serde_json::json!({
-                    "term": { format!("{column}.keyword"): val }
-                }));
+                // Typed term (see es_term_clause): string columns address
+                // the keyword sub-field (on the analysed text field a
+                // value like "tenant-a" never matches — verified against
+                // real ES 8.17 dynamic mapping); typed columns address
+                // the bare typed field. Malformed value: impossible
+                // clause, fail closed like the PG compiler.
+                clauses.push(es_term_clause(table_columns, column, val).unwrap_or_else(impossible));
             }
             RowFilterConfig::SubqueryFilter {
                 columns,
@@ -197,7 +343,7 @@ pub(crate) async fn apply_es(
                         None => {
                             let cols: Vec<String> = match_columns.clone();
                             let sql = format!(
-                                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT DISTINCT {} FROM {} WHERE {} = $1) t",
+                                "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT DISTINCT {} FROM {} WHERE {}::text = $1) t",
                                 join_quoted(&cols),
                                 quote_ident(from_source),
                                 quote_ident(user_column),
@@ -226,10 +372,9 @@ pub(crate) async fn apply_es(
                                 if let Some(mcol) = match_columns.get(col_idx)
                                     && let Some(v) = obj.get(mcol.as_str())
                                     && !v.is_null()
+                                    && let Some(clause) = es_value_clause(table_columns, col, v)
                                 {
-                                    must.push(
-                                        serde_json::json!({ "term": { format!("{col}.keyword"): v } }),
-                                    );
+                                    must.push(clause);
                                 }
                             }
                         }
@@ -260,6 +405,7 @@ pub(crate) async fn apply_pg(
     permission_cache: &Arc<Mutex<PermissionCache>>,
     identity: Option<&Identity>,
     row_filters: &[RowFilterConfig],
+    table_columns: &[ColumnConfig],
     params: &mut Vec<String>,
 ) -> Result<Vec<String>, Error> {
     if row_filters.is_empty() {
@@ -282,8 +428,19 @@ pub(crate) async fn apply_pg(
         };
         match rf {
             RowFilterConfig::ColumnFilter { column, .. } => {
-                params.push(val.to_string());
-                fragments.push(format!("m.{} = ${}", quote_ident(column), params.len()));
+                match typed_equality(
+                    &format!("m.{}", quote_ident(column)),
+                    table_columns,
+                    column,
+                    val,
+                    params.len() + 1,
+                ) {
+                    Some(eq) => {
+                        params.push(val.to_string());
+                        fragments.push(eq);
+                    }
+                    None => fragments.push("1 = 0".to_string()),
+                }
             }
             RowFilterConfig::SubqueryFilter {
                 columns,
@@ -302,7 +459,7 @@ pub(crate) async fn apply_pg(
                         cached
                     } else {
                         let sql = format!(
-                            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT DISTINCT {} FROM {} WHERE {} = $1) t",
+                            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT DISTINCT {} FROM {} WHERE {}::text = $1) t",
                             join_quoted(&cols),
                             quote_ident(from_source),
                             quote_ident(user_column),
@@ -330,13 +487,17 @@ pub(crate) async fn apply_pg(
                                         .or_else(|| v.as_i64().map(|n| n.to_string()))
                                         .or_else(|| v.as_f64().map(|n| n.to_string()))
                                         .or_else(|| v.as_bool().map(|b| b.to_string()));
-                                    if let Some(scalar) = scalar {
+                                    if let Some(scalar) = scalar
+                                        && let Some(eq) = typed_equality(
+                                            &format!("m.{}", quote_ident(col)),
+                                            table_columns,
+                                            col,
+                                            &scalar,
+                                            params.len() + 1,
+                                        )
+                                    {
                                         params.push(scalar);
-                                        and_parts.push(format!(
-                                            "m.{} = ${}",
-                                            quote_ident(col),
-                                            params.len()
-                                        ));
+                                        and_parts.push(eq);
                                     }
                                 }
                             }
@@ -400,6 +561,7 @@ mod tests {
             &mut params,
             &identity_with("x-tenant-id", "tenant-a"),
             &row_filters,
+            &[typed_column("tenant_id", ColumnType::String)],
         );
         assert!(sql.contains(" WHERE \"tenant_id\" = $1"));
         assert_eq!(params, vec!["tenant-a"]);
@@ -411,13 +573,20 @@ mod tests {
             &mut params,
             &identity_with("x-tenant-id", "tenant-b"),
             &row_filters,
+            &[typed_column("tenant_id", ColumnType::String)],
         );
         assert!(sql.contains("\"tenant_id\" = $1"));
         assert_eq!(params, vec!["tenant-b"]);
 
         sql = String::from("SELECT * FROM materials");
         params.clear();
-        apply_row_filters(&mut sql, &mut params, &Identity::default(), &row_filters);
+        apply_row_filters(
+            &mut sql,
+            &mut params,
+            &Identity::default(),
+            &row_filters,
+            &[],
+        );
         assert!(!sql.contains("tenant_id"));
         assert!(params.is_empty());
     }
@@ -431,6 +600,7 @@ mod tests {
             &mut params,
             &Identity::default(),
             &[subquery_filter()],
+            &[],
         );
         assert_eq!(sql, "SELECT * FROM materials WHERE 1 = 0");
         assert!(params.is_empty());
@@ -445,6 +615,7 @@ mod tests {
             &mut params,
             &identity_with("x-role", "sales,admin"),
             &[column_filter(), subquery_filter()],
+            &[],
         );
         assert_eq!(sql, "SELECT * FROM materials");
         assert!(params.is_empty());
@@ -458,7 +629,13 @@ mod tests {
 
         let mut sql = String::from("SELECT * FROM materials");
         let mut params = Vec::new();
-        apply_row_filters(&mut sql, &mut params, &identity, &row_filters);
+        apply_row_filters(
+            &mut sql,
+            &mut params,
+            &identity,
+            &row_filters,
+            &[typed_column("tenant_id", ColumnType::String)],
+        );
         assert!(sql.contains(" WHERE \"tenant_id\" = $1"));
         assert_eq!(params, vec!["tenant-a"]);
 
@@ -466,7 +643,7 @@ mod tests {
             .connect_lazy("postgres://user:pass@localhost:5432/morphis")
             .unwrap();
         let cache = Arc::new(Mutex::new(PermissionCache::new()));
-        let es = apply_es(&pool, &cache, Some(&identity), &row_filters)
+        let es = apply_es(&pool, &cache, Some(&identity), &row_filters, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -494,7 +671,7 @@ mod tests {
             Duration::from_secs(60),
         );
 
-        let es = apply_es(&pool, &cache, Some(&identity), &row_filters)
+        let es = apply_es(&pool, &cache, Some(&identity), &row_filters, &[])
             .await
             .unwrap();
         assert_eq!(
@@ -529,13 +706,200 @@ mod tests {
             Duration::from_secs(60),
         );
 
-        let es = apply_es(&pool, &cache, Some(&identity), &row_filters)
+        let es = apply_es(&pool, &cache, Some(&identity), &row_filters, &[])
             .await
             .unwrap();
         assert_eq!(
             es,
             vec![serde_json::json!({ "term": { "__no_match": "__impossible" } })]
         );
+    }
+
+    /// H2 residual: ES row filters on typed columns. The old compiler
+    /// always emitted `{column}.keyword` with a string value; a bigint
+    /// tenant is mapped as `long` in ES (no keyword sub-field), so scoped
+    /// ES search silently returned nothing while PG search worked.
+    #[tokio::test]
+    async fn es_compiler_emits_typed_terms_for_typed_columns() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://user:pass@localhost:5432/morphis")
+            .unwrap();
+        let cache = Arc::new(Mutex::new(PermissionCache::new()));
+        let columns = vec![
+            typed_column("tenant_id", ColumnType::Int64),
+            typed_column("owner_id", ColumnType::Uuid),
+            typed_column("active", ColumnType::Boolean),
+        ];
+        let filters = vec![
+            RowFilterConfig::ColumnFilter {
+                column: "tenant_id".into(),
+                from_header: "X-Tenant-ID".into(),
+                auto_set: false,
+            },
+            RowFilterConfig::ColumnFilter {
+                column: "owner_id".into(),
+                from_header: "X-Owner-ID".into(),
+                auto_set: false,
+            },
+            RowFilterConfig::ColumnFilter {
+                column: "active".into(),
+                from_header: "X-Active".into(),
+                auto_set: false,
+            },
+        ];
+        let mut headers = HashMap::new();
+        headers.insert("x-tenant-id".to_string(), "42".to_string());
+        headers.insert(
+            "x-owner-id".to_string(),
+            "123E4567-E89B-12D3-A456-426614174000".to_string(),
+        );
+        headers.insert("x-active".to_string(), "t".to_string());
+        let es = apply_es(
+            &pool,
+            &cache,
+            Some(&Identity::from_raw(headers)),
+            &filters,
+            &columns,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            es,
+            vec![
+                serde_json::json!({ "term": { "tenant_id": 42 } }),
+                serde_json::json!({
+                    "term": { "owner_id.keyword": "123e4567-e89b-12d3-a456-426614174000" }
+                }),
+                serde_json::json!({ "term": { "active": true } }),
+            ]
+        );
+
+        // Malformed typed identity: impossible clause, never a widened
+        // or erroring query (fail closed, same as PG).
+        let es = apply_es(
+            &pool,
+            &cache,
+            Some(&identity_with("x-tenant-id", "42x")),
+            &filters[..1],
+            &columns,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            es,
+            vec![serde_json::json!({ "term": { "__no_match": "__impossible" } })]
+        );
+
+        // Subquery permission values: numbers address the bare typed
+        // field even without a declared column type.
+        assert_eq!(
+            es_value_clause(&[], "tenant_id", &serde_json::json!(42)),
+            Some(serde_json::json!({ "term": { "tenant_id": 42 } }))
+        );
+        assert_eq!(
+            es_value_clause(&[], "tenant_id", &serde_json::json!("tenant-a")),
+            Some(serde_json::json!({ "term": { "tenant_id.keyword": "tenant-a" } }))
+        );
+    }
+
+    fn typed_column(name: &str, col_type: ColumnType) -> ColumnConfig {
+        ColumnConfig {
+            name: name.into(),
+            col_type,
+            nullable: false,
+            unique: false,
+            auto_increment: false,
+            default: None,
+            prompt: None,
+            examples: None,
+            mask: None,
+        }
+    }
+
+    /// H2: a row filter on a typed column (int/uuid tenant) must cast the
+    /// bound identity value — Postgres has no `bigint = text` operator, so
+    /// the uncast form errored every scoped query. A malformed identity
+    /// value denies all rows instead of erroring (fail closed).
+    #[test]
+    fn sql_compiler_casts_typed_row_filter_columns() {
+        let columns = vec![
+            typed_column("tenant_id", ColumnType::Int64),
+            typed_column("owner_id", ColumnType::Uuid),
+        ];
+        let filters = vec![
+            RowFilterConfig::ColumnFilter {
+                column: "tenant_id".into(),
+                from_header: "X-Tenant-ID".into(),
+                auto_set: false,
+            },
+            RowFilterConfig::ColumnFilter {
+                column: "owner_id".into(),
+                from_header: "X-Owner-ID".into(),
+                auto_set: false,
+            },
+        ];
+        let mut identity = HashMap::new();
+        identity.insert("x-tenant-id".to_string(), "42".to_string());
+        identity.insert(
+            "x-owner-id".to_string(),
+            "123E4567-E89B-12D3-A456-426614174000".to_string(),
+        );
+        let mut sql = String::from("SELECT * FROM docs");
+        let mut params = Vec::new();
+        apply_row_filters(
+            &mut sql,
+            &mut params,
+            &Identity::from_raw(identity),
+            &filters,
+            &columns,
+        );
+        assert_eq!(
+            sql,
+            "SELECT * FROM docs WHERE \"tenant_id\" = $1::bigint AND \"owner_id\" = $2::uuid"
+        );
+        assert_eq!(params.len(), 2);
+
+        // Malformed tenant id: deny all, bind nothing, never a cast error.
+        let mut sql = String::from("SELECT * FROM docs");
+        let mut params = Vec::new();
+        apply_row_filters(
+            &mut sql,
+            &mut params,
+            &identity_with("x-tenant-id", "42; DROP TABLE docs"),
+            &filters[..1],
+            &columns,
+        );
+        assert_eq!(sql, "SELECT * FROM docs WHERE 1 = 0");
+        assert!(params.is_empty());
+
+        // Filter column not declared in config: text-form comparison still
+        // works against a physical typed column.
+        let mut sql = String::from("SELECT * FROM docs");
+        let mut params = Vec::new();
+        apply_row_filters(
+            &mut sql,
+            &mut params,
+            &identity_with("x-tenant-id", "42"),
+            &filters[..1],
+            &[],
+        );
+        assert_eq!(sql, "SELECT * FROM docs WHERE \"tenant_id\"::text = $1");
+    }
+
+    #[test]
+    fn subquery_filter_compares_user_column_as_text() {
+        // The permission source's user_column type is not in config; it may
+        // be int/uuid, where `user_id = $text` has no operator.
+        let mut sql = String::from("SELECT * FROM docs");
+        let mut params = Vec::new();
+        apply_row_filters(
+            &mut sql,
+            &mut params,
+            &identity_with("x-user-id", "7"),
+            &[subquery_filter()],
+            &[],
+        );
+        assert!(sql.contains("\"user_id\"::text = $1"), "{sql}");
     }
 
     #[test]
