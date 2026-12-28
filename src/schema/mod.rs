@@ -298,8 +298,13 @@ pub async fn execute_guarded(
     let audit_identity = identity.clone();
     let started = std::time::Instant::now();
 
+    // Depth before cost: a nested relation cycle violates both, and the
+    // depth error is the actionable one.
+    let depth_error = limits::depth_error(&query, config.limits.max_depth);
     let cost = estimate_cost(&query, request.operation_name.as_deref(), config);
-    let resp = if config.limits.max_cost > 0 && cost > config.limits.max_cost {
+    let resp = if let Some(message) = depth_error {
+        async_graphql::Response::from_errors(vec![async_graphql::ServerError::new(message, None)])
+    } else if config.limits.max_cost > 0 && cost > config.limits.max_cost {
         async_graphql::Response::from_errors(vec![async_graphql::ServerError::new(
             format!(
                 "query cost estimate {cost} exceeds limits.max_cost {}",
@@ -1034,6 +1039,38 @@ mod tests {
         assert!(
             estimate_cost("{ materialsList { mat_no } }", None, &config)
                 > estimate_cost("{ materials { mat_no } }", None, &config)
+        );
+    }
+
+    /// A nested relation cycle violates depth and cost at once; the depth
+    /// error must win (integration `tests/queries.hurl` asserts it).
+    #[tokio::test]
+    async fn depth_error_wins_over_cost_ceiling() {
+        let config = Arc::new(crate::config::Config::from_file("config.yaml").unwrap());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy(&config.database.url)
+            .unwrap();
+        let schema = build_schema(config.clone(), pool).await;
+        let query = "{ materials(id: \"M001\") { material_features { feature_attributes \
+            { material_feature { material { material_features { feature_attributes \
+            { material_feature { material { material_features { name } } } } } } } } } } }";
+        assert!(
+            estimate_cost(query, None, &config) > config.limits.max_cost,
+            "precondition: query also exceeds the cost ceiling"
+        );
+        let resp = execute_guarded(
+            &schema,
+            async_graphql::Request::new(query),
+            Identity::default(),
+            &config,
+            "test",
+        )
+        .await;
+        assert!(!resp.is_ok());
+        assert!(
+            errors(&resp).contains("nested too deep"),
+            "{}",
+            errors(&resp)
         );
     }
 

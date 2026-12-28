@@ -69,6 +69,18 @@ impl Extension for DepthLimitExtension {
     }
 }
 
+/// Depth-limit violation message for a raw query, if any. Checked before
+/// the cost ceiling in `execute_guarded`: a deeply nested relation cycle
+/// also blows the cost estimate, and the depth error names the actual
+/// problem. Unparseable queries return `None` — the schema reports the
+/// parse error itself.
+pub(crate) fn depth_error(query: &str, limit: usize) -> Option<String> {
+    let doc = async_graphql::parser::parse_query(query).ok()?;
+    let depth = max_depth(&doc);
+    (depth > limit)
+        .then(|| format!("Query is nested too deep ({depth} levels, maximum is {limit})"))
+}
+
 /// Deepest nesting across every operation in the document, ignoring
 /// introspection root fields.
 pub(crate) fn max_depth(doc: &ExecutableDocument) -> usize {
