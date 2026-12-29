@@ -398,24 +398,31 @@ pub(crate) async fn apply_es(
     Ok(clauses)
 }
 
-/// PG compiler: resolves row filters into SQL WHERE fragments for PGroonga
-/// search queries. Reuses the same PermissionCache as the ES compiler.
-pub(crate) async fn apply_pg(
-    pool: &Pool<Postgres>,
-    permission_cache: &Arc<Mutex<PermissionCache>>,
+/// PG compiler: resolves row filters into JSONB containment clauses for the
+/// indexed search document, with permission-table semi-joins for subqueries.
+pub(crate) fn apply_pg(
     identity: Option<&Identity>,
     row_filters: &[RowFilterConfig],
-    table_columns: &[ColumnConfig],
+    search_column: &str,
+    table_alias: &str,
     params: &mut Vec<String>,
-) -> Result<Vec<String>, Error> {
+) -> Vec<String> {
+    // Compile filters into jsonb containment checks on the indexed search
+    // document, using a permission-table semi-join instead of expanding every
+    // permission row into a large OR expression.
+    let doc = if table_alias.is_empty() {
+        quote_ident(search_column)
+    } else {
+        format!("{table_alias}.{}", quote_ident(search_column))
+    };
     if row_filters.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let Some(identity) = identity else {
-        return Ok(vec!["1 = 0".to_string()]);
+        return vec!["1 = 0".to_string()];
     };
     if is_admin(identity) {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut fragments = Vec::new();
     for rf in row_filters {
@@ -428,96 +435,43 @@ pub(crate) async fn apply_pg(
         };
         match rf {
             RowFilterConfig::ColumnFilter { column, .. } => {
-                match typed_equality(
-                    &format!("m.{}", quote_ident(column)),
-                    table_columns,
-                    column,
-                    val,
-                    params.len() + 1,
-                ) {
-                    Some(eq) => {
-                        params.push(val.to_string());
-                        fragments.push(eq);
-                    }
-                    None => fragments.push("1 = 0".to_string()),
-                }
+                params.push(val.to_string());
+                fragments.push(format!(
+                    "{doc} @> jsonb_build_object('{}', ${})",
+                    column.replace('\'', "''"),
+                    params.len()
+                ));
             }
             RowFilterConfig::SubqueryFilter {
                 columns,
                 match_columns,
                 from_source,
                 user_column,
-                cache_ttl_secs,
                 ..
             } => {
-                let cache_key = cache_key(from_source, user_column, match_columns, val);
-                let ttl = Duration::from_secs(cache_ttl_secs.unwrap_or(60));
-                let cols: Vec<String> = match_columns.clone();
-                let rows = {
-                    let mut cache = permission_cache.lock().await;
-                    if let Some(cached) = cache.get(&cache_key) {
-                        cached
-                    } else {
-                        let sql = format!(
-                            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT DISTINCT {} FROM {} WHERE {}::text = $1) t",
-                            join_quoted(&cols),
-                            quote_ident(from_source),
-                            quote_ident(user_column),
-                        );
-                        let result: Arc<[Value]> =
-                            Arc::from(db::fetch_rows(pool, &sql, &[db::Bind::Text(val)]).await?);
-                        cache.set(cache_key, result.clone(), ttl);
-                        result
-                    }
-                };
-                if rows.is_empty() || columns.len() != match_columns.len() {
+                if columns.is_empty() || columns.len() != match_columns.len() {
                     fragments.push("1 = 0".to_string());
-                } else {
-                    let mut or_parts = Vec::new();
-                    for row in rows.iter() {
-                        if let Some(obj) = row.as_object() {
-                            let mut and_parts = Vec::new();
-                            for (col_idx, col) in columns.iter().enumerate() {
-                                if let Some(mcol) = match_columns.get(col_idx)
-                                    && let Some(v) = obj.get(mcol.as_str())
-                                {
-                                    let scalar = v
-                                        .as_str()
-                                        .map(str::to_string)
-                                        .or_else(|| v.as_i64().map(|n| n.to_string()))
-                                        .or_else(|| v.as_f64().map(|n| n.to_string()))
-                                        .or_else(|| v.as_bool().map(|b| b.to_string()));
-                                    if let Some(scalar) = scalar
-                                        && let Some(eq) = typed_equality(
-                                            &format!("m.{}", quote_ident(col)),
-                                            table_columns,
-                                            col,
-                                            &scalar,
-                                            params.len() + 1,
-                                        )
-                                    {
-                                        params.push(scalar);
-                                        and_parts.push(eq);
-                                    }
-                                }
-                            }
-                            // Partial rows (missing/unsupported match
-                            // values) must not widen the clause.
-                            if and_parts.len() == columns.len() && !and_parts.is_empty() {
-                                or_parts.push(format!("({})", and_parts.join(" AND ")));
-                            }
-                        }
-                    }
-                    if or_parts.is_empty() {
-                        fragments.push("1 = 0".to_string());
-                    } else {
-                        fragments.push(format!("({})", or_parts.join(" OR ")));
-                    }
+                    continue;
                 }
+                params.push(val.to_string());
+                let pairs = columns
+                    .iter()
+                    .zip(match_columns.iter())
+                    .map(|(col, mcol)| {
+                        format!("'{}', p.{}", col.replace('\'', "''"), quote_ident(mcol))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                fragments.push(format!(
+                    "EXISTS (SELECT 1 FROM {} p WHERE p.{}::text = ${} AND {doc} @> jsonb_build_object({pairs}))",
+                    quote_ident(from_source),
+                    quote_ident(user_column),
+                    params.len()
+                ));
             }
         }
     }
-    Ok(fragments)
+    fragments
 }
 
 #[cfg(test)]
@@ -650,6 +604,33 @@ mod tests {
             es,
             vec![serde_json::json!({ "term": { "tenant_id.keyword": "tenant-a" } })]
         );
+    }
+
+    #[tokio::test]
+    async fn pg_compiler_filters_search_document_and_joins_permissions() {
+        let identity = Identity::from_raw(HashMap::from([
+            ("x-tenant-id".to_string(), "tenant-a".to_string()),
+            ("x-user-id".to_string(), "user-1".to_string()),
+        ]));
+        let row_filters = vec![column_filter(), subquery_filter()];
+        let mut params = Vec::new();
+
+        let fragments = apply_pg(
+            Some(&identity),
+            &row_filters,
+            "search_doc",
+            "m",
+            &mut params,
+        );
+
+        assert_eq!(
+            fragments,
+            vec![
+                "m.\"search_doc\" @> jsonb_build_object('tenant_id', $1)",
+                "EXISTS (SELECT 1 FROM \"user_permissions\" p WHERE p.\"user_id\"::text = $2 AND m.\"search_doc\" @> jsonb_build_object('tenant_id', p.\"tenant_id\"))",
+            ]
+        );
+        assert_eq!(params, ["tenant-a", "user-1"]);
     }
 
     #[tokio::test]

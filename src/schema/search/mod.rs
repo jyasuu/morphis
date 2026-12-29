@@ -277,12 +277,32 @@ async fn load_hit_documents(
     );
     let mut filter_params: Vec<String> = vec![String::new()];
     if let Some(identity) = identity {
-        let columns = service
-            .tables
-            .get(&idx_cfg.graphql_type)
-            .map(|tc| tc.columns.as_slice())
-            .unwrap_or(&[]);
-        apply_row_filters(&mut sql, &mut filter_params, identity, row_filters, columns);
+        if idx_cfg.backend == SearchBackend::Elasticsearch {
+            let columns = service
+                .tables
+                .get(&idx_cfg.graphql_type)
+                .map(|tc| tc.columns.as_slice())
+                .unwrap_or(&[]);
+            apply_row_filters(&mut sql, &mut filter_params, identity, row_filters, columns);
+        } else {
+            let mut frag_params: Vec<String> = Vec::new();
+            let fragments = row_filter::apply_pg(
+                Some(identity),
+                row_filters,
+                &idx_cfg.search_column,
+                "",
+                &mut frag_params,
+            );
+            for frag in fragments {
+                let mut renumbered = frag;
+                for i in (1..=frag_params.len()).rev() {
+                    renumbered = renumbered.replace(&format!("${i}"), &format!("$\u{1}{}", i + 1));
+                }
+                renumbered = renumbered.replace("$\u{1}", "$");
+                sql.push_str(&format!(" AND {renumbered}"));
+            }
+            filter_params.extend(frag_params);
+        }
     }
     sql.push_str(") t");
     let filter_params: Vec<String> = filter_params.into_iter().skip(1).collect();
@@ -514,20 +534,13 @@ async fn search_pg(
     let mut where_clauses: Vec<String> = Vec::new();
 
     // Row-level security
-    let rls_columns = service
-        .tables
-        .get(&index_cfg.graphql_type)
-        .map(|tc| tc.columns.clone())
-        .unwrap_or_default();
     let rls_fragments = row_filter::apply_pg(
-        &service.pool,
-        &service.permission_cache,
         identity,
         row_filters,
-        &rls_columns,
+        &index_cfg.search_column,
+        "m",
         &mut params,
-    )
-    .await?;
+    );
     where_clauses.extend(rls_fragments);
 
     // Structured filters
